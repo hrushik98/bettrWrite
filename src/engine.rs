@@ -560,13 +560,19 @@ fn paste_over(
         platform.set_clipboard_text(text)?;
         return Ok(Pasted::Changed);
     }
+    let wait_for_keys = || {
+        platform.wait_for_keys().or_else(|error| {
+            platform.set_clipboard_text(text)?;
+            Err(error.context("Could not paste. The result is on your clipboard"))
+        })
+    };
+    // The user may copy something while we wait, so save the clipboard only afterwards. Saving
+    // can take a while too.
+    wait_for_keys()?;
     let Ok(saved) = platform.clipboard() else {
         return Ok(Pasted::ClipboardBusy);
     };
-    if let Err(error) = platform.wait_for_keys() {
-        platform.set_clipboard_text(text)?;
-        return Err(error.context("Could not paste. The result is on your clipboard"));
-    }
+    wait_for_keys()?;
 
     let offer = platform.offer_text(text, window)?;
     if platform.clipboard_text().ok().flatten().as_deref() != Some(text) {
@@ -1103,6 +1109,16 @@ mod tests {
             undo_last(&fake, &fake, &config()).unwrap();
             assert_eq!(fake.last_note(), "Nothing to undo.");
         }
+    }
+
+    #[test]
+    fn keeps_what_the_user_copied_at_the_last_moment() {
+        let fake = Fake::new("teh", "the");
+        fake.at_last_moment
+            .set(|fake| fake.set_clipboard_text("just copied").unwrap());
+        run_fix(&fake);
+        assert_eq!(fake.pasted(), ["the"]);
+        assert_eq!(fake.copied(), "just copied");
     }
 
     #[test]
