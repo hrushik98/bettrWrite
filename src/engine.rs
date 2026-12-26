@@ -492,13 +492,9 @@ fn undo_last(platform: &dyn Platform, host: &dyn Host) -> Result<()> {
         return Ok(());
     };
 
-    let length = state.after.graphemes(true).count();
     let selected = platform.active_window()? == state.window
-        && length <= MAX_UNDO_CHARS
-        && (platform.selection()? == state.after || {
-            platform.select_back(length)?;
-            wait_for_selection(platform, host, &state.after)?
-        });
+        && state.after.graphemes(true).count() <= MAX_UNDO_CHARS
+        && (platform.selection()? == state.after || select_text(platform, host, &state.after)?);
     if selected {
         paste_and_restore(platform, host, &state.before, false)?;
         host.notify("Your original text is back.");
@@ -512,14 +508,38 @@ fn undo_last(platform: &dyn Platform, host: &dyn Host) -> Result<()> {
     Ok(())
 }
 
-fn wait_for_selection(platform: &dyn Platform, host: &dyn Host, expected: &str) -> Result<bool> {
+/// Select `text`, which should be right before the cursor. False if something else is there.
+///
+/// Apps disagree on what one cursor step is in scripts like Telugu, so this goes by what
+/// they report as selected and adds the steps that are missing.
+fn select_text(platform: &dyn Platform, host: &dyn Host, text: &str) -> Result<bool> {
+    let mut missing = text;
+    while !missing.is_empty() {
+        platform.select_back(missing.graphemes(true).count())?;
+        let selected = settled_selection(platform, host, text)?;
+        match text.strip_suffix(selected.as_str()) {
+            Some(rest) if rest.len() < missing.len() => missing = rest,
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// The selection once it is `expected` or has stopped changing.
+fn settled_selection(platform: &dyn Platform, host: &dyn Host, expected: &str) -> Result<String> {
+    let before = platform.selection()?;
+    let mut last = before.clone();
+    let mut unchanged = 0;
     for _ in 0..20 {
-        if platform.selection()? == expected {
-            return Ok(true);
+        if last == expected || (last != before && unchanged >= 4) {
+            break;
         }
         host.sleep(Duration::from_millis(50));
+        let selection = platform.selection()?;
+        unchanged = if selection == last { unchanged + 1 } else { 0 };
+        last = selection;
     }
-    Ok(false)
+    Ok(last)
 }
 
 pub fn daemon() -> Result<()> {
@@ -610,7 +630,7 @@ mod tests {
         selection: RefCell<String>,
         clipboard: RefCell<Clipboard>,
         pasted: RefCell<Vec<(PasteKeys, String)>>,
-        /// What Shift+Left selects
+        /// The text before the cursor
         behind_cursor: String,
         paste_fails: bool,
         reply: String,
@@ -702,8 +722,11 @@ mod tests {
             self.selection.borrow_mut().clear();
             Ok(())
         }
-        fn select_back(&self, _count: usize) -> Result<()> {
-            *self.selection.borrow_mut() = self.behind_cursor.clone();
+        fn select_back(&self, count: usize) -> Result<()> {
+            // Some apps step by code point rather than by what looks like one character
+            let selected = self.selection.borrow().chars().count() + count;
+            let skip = self.behind_cursor.chars().count().saturating_sub(selected);
+            *self.selection.borrow_mut() = self.behind_cursor.chars().skip(skip).collect();
             Ok(())
         }
     }
@@ -894,11 +917,11 @@ mod tests {
 
     #[test]
     fn undo_puts_the_original_back() {
-        let mut fake = Fake::new("teh 👩‍💻", "the 👩‍💻");
-        fake.behind_cursor = "the 👩‍💻".into();
+        let mut fake = Fake::new("teh 👩‍💻 నమస్తే", "the 👩‍💻 నమస్తే");
+        fake.behind_cursor = "Hi, the 👩‍💻 నమస్తే".into();
         run_fix(&fake);
         undo_last(&fake, &fake).unwrap();
-        assert_eq!(fake.pasted(), ["the 👩‍💻", "teh 👩‍💻"]);
+        assert_eq!(fake.pasted(), ["the 👩‍💻 నమస్తే", "teh 👩‍💻 నమస్తే"]);
         assert_eq!(fake.copied(), "precious");
         undo_last(&fake, &fake).unwrap();
         assert_eq!(fake.last_note(), "Nothing to undo.");
