@@ -1,135 +1,178 @@
 # bettrWrite
 
-A simple yet powerful tool that lets you process selected text using AI models by pressing configurable keyboard shortcuts. Send selected text to OpenAI's API, DeepSeek's API or a local Ollama instance, get the processed version back, and automatically replace the original text.
+Select text in any Linux app, press a hotkey, and AI fixes, shortens, translates or explains it, right where it is.
 
-Ideal for grammar correction, summarization, translation, code explanation, and more!
+![Selecting text, fixing it with a hotkey, and picking another action from the menu](docs/demo.gif)
 
-## Features
+- **Works in any app** where you can select and paste text, on X11 and Wayland.
+- **Bring your own AI:** DeepSeek, OpenAI, anything with an OpenAI-compatible API, or a local model through Ollama.
+- **Careful with your work:** if you type, click or switch windows while it works, nothing is replaced and the result waits on your clipboard. Otherwise, what you had copied is put back afterwards.
+- **Undo** brings your original text back, even in apps without an undo of their own.
+- **One small Rust program.** No Electron, no Python, no browser extension.
 
--   **Configurable Shortcuts:** Define multiple keyboard shortcuts for different tasks (e.g., `Ctrl+E` for grammar, `Ctrl+S` for summary).
--   **Multiple Backends:** Supports **OpenAI API** (GPT-4o, etc.), **DeepSeek API** (`deepseek-flash`, etc.) and **local Ollama models** (Llama3, Mistral, etc.).
--   **Custom Prompts:** Assign a unique system prompt to each shortcut to tailor the AI's task.
--   **Works System-Wide:** Use it in any Linux application that allows text selection.
--   **Preserves Meaning (Optional):** Default prompt focuses on grammar correction without changing meaning, but you can customize prompts for any text transformation.
--   **Notifications:** Desktop notifications for operation status.
--   **Error Logging:** Logs errors to `~/bettrwrite_errors.log`.
+## Install
 
-## Requirements
+Download the `.deb` from the [latest release](https://github.com/hrushik98/bettrWrite/releases/latest), then:
 
--   Linux system (tested on Debian/Ubuntu derivatives like Mint, should work on others).
--   Required packages: `xclip`, `xdotool`, `jq`, `curl`, `xbindkeys`, `libnotify-bin`.
--   **If using OpenAI:** An OpenAI API key.
--   **If using DeepSeek:** A DeepSeek API key.
--   **If using Ollama:**
-    -   Ollama installed and running (see [https://ollama.com](https://ollama.com)).
-    -   Desired Ollama models pulled (e.g., `ollama pull llama3.2`).
-
-## Installation
-
-1.  Clone this repository:
-    ```bash
-    git clone https://github.com/yourusername/bettrwrite.git # Replace with actual repo URL
-    cd bettrwrite
-    ```
-
-2.  Run the installer script:
-    ```bash
-    ./install.sh
-    ```
-    The script will:
-    -   Install required dependencies if missing (using `sudo apt-get`).
-    -   Ask if you want to configure OpenAI, DeepSeek and/or Ollama.
-    -   Guide you through setting up the API key (for OpenAI or DeepSeek) or selecting and validating a local model (for Ollama).
-    -   Create a configuration file at `~/.config/bettrwrite/config.json`.
-    -   Set up a default shortcut (`Ctrl+E`) for grammar correction using your chosen backend.
-    -   Configure `xbindkeys` to handle the shortcuts and start automatically on login.
-
-## Usage
-
-1.  Select text in any application.
-2.  Press the configured keyboard shortcut (e.g., `Ctrl+E` for the default grammar correction).
-3.  Wait a moment for the AI model to process the text.
-4.  The selected text will be automatically replaced with the processed version.
-
-If you switch windows or select something else while waiting, nothing is replaced and the result is left on your clipboard. Otherwise your clipboard is restored after the paste: copied files, images and plain text are kept, but rich text comes back as plain text.
-
-## Configuration: Adding Custom Shortcuts & Prompts
-
-You can define your own text processing actions by editing two files:
-
-1.  **Configuration (`~/.config/bettrwrite/config.json`):**
-    -   Defines the *behavior* of each shortcut.
-    -   Add new JSON objects to the `shortcuts` array. Each object needs:
-        -   `id`: A unique name (string, no spaces) for this shortcut (e.g., "summarize", "translate_es").
-        -   `keys`: The key combination string used by `xbindkeys` (e.g., "control + s", "alt + shift + t").
-        -   `backend`: `"openai"`, `"deepseek"` or `"ollama"`.
-        -   `model`: The specific model name (e.g., `"gpt-4o"`, `"deepseek-flash"`, `"llama3.2:latest"`).
-        -   `prompt`: The system prompt telling the AI what to do. **Important:** Instruct the model to output *only* the desired text, otherwise, you might get conversational fluff pasted back.
-        -   `ollama_options` / `openai_options` / `deepseek_options`: Optional JSON objects for backend-specific parameters (like `temperature`). For DeepSeek, the installer sets `"reasoning_effort": "low"`; `"thinking": { "type": "disabled" }` is faster but misses more errors. See the respective API docs.
-    -   You can also edit the `settings` section to change the Ollama URL or update the OpenAI key (`openai_api_key`) or DeepSeek key (`deepseek_api_key`).
-
-    **Example `shortcuts` entry in `config.json` for summarization:**
-    ```json
-     {
-       "id": "summarize_short",
-       "keys": "control + shift + s",
-       "backend": "ollama",
-       "model": "mistral:latest",
-       "prompt": "Summarize the following text into a single short sentence. Output ONLY the summary sentence.",
-       "ollama_options": { "temperature": 0.6 }
-     }
-    ```
-
-2.  **Keybindings (`~/.xbindkeysrc`):**
-    -   Maps the physical key presses to execute the script with the correct `id`.
-    -   For each *new* shortcut defined in `config.json`, add a corresponding entry here. The format is:
-        ```
-        "/path/to/bettrwrite.sh <id>"
-          <keys>
-        ```
-    -   The script path is typically `~/.config/bettrwrite/bettrwrite.sh`.
-    -   `<id>` must match the `id` you defined in `config.json`.
-    -   `<keys>` must match the `keys` you defined in `config.json`.
-
-    **Example entry in `~/.xbindkeysrc` corresponding to the summarization example:**
-    ```
-    "~/.config/bettrwrite/bettrwrite.sh summarize_short"
-      control + shift + s
-    ```
-
-3.  **Apply Changes:** After editing `~/.xbindkeysrc`, you need to reload `xbindkeys`:
-    ```bash
-    pkill xbindkeys && xbindkeys
-    ```
-    Changes to `config.json` are read by the script each time it runs, so no restart is needed for those.
-
-**Common Shortcut Ideas:**
-
--   `Control + Alt + C`: Explain selected code.
--   `Control + T`: Translate selected text (specify target language in prompt).
--   `Control + Shift + E`: Change tone of selected text (e.g., make more formal/casual).
--   `Control + Alt + S`: Spell check only.
-
-## Troubleshooting
-
--   **Check Logs:** Look for errors in `~/bettrwrite_errors.log`.
--   **xbindkeys Running?** Check with `ps aux | grep xbindkeys`. If not running, start it with `xbindkeys`. If it fails, check `~/.xbindkeys_errors`.
--   **xbindkeys Configuration:** Ensure `~/.xbindkeysrc` has the correct path to `bettrwrite.sh` and the correct `id` and `keys` matching `config.json`. Reload `xbindkeys` after changes (`pkill xbindkeys && xbindkeys`).
--   **Ollama Issues:**
-    -   Is the Ollama server running? (`ollama ps` or `curl http://localhost:11434/`). Start it if necessary.
-    -   Does the specified model exist locally? (`ollama list`). Pull it if needed (`ollama pull <model_name>`).
-    -   Is the `ollama_base_url` in `config.json` correct?
--   **OpenAI Issues:**
-    -   Is the API key correct? (Check `config.json` or `OPENAI_API_KEY` environment variable).
-    -   Test the key directly (see original README example or OpenAI docs).
--   **DeepSeek Issues:**
-    -   Is `deepseek_api_key` in `config.json` correct? If it is empty, the `DEEPSEEK_API_KEY` environment variable is used.
-    -   List the models your key can use: `curl https://api.deepseek.com/models -H "Authorization: Bearer <key>"`.
--   **Permissions:** Ensure `~/.config/bettrwrite/bettrwrite.sh` is executable (`chmod +x ~/.config/bettrwrite/bettrwrite.sh`).
--   **Dependencies:** Make sure `jq`, `curl`, `xclip`, `xdotool`, `libnotify-bin` are installed.
-
-## Uninstallation
-
-Run the `uninstall.sh` script:
 ```bash
-./uninstall.sh
+sudo apt install ./bettrwrite_*.deb
+bettrwrite setup
+```
+
+Or build it with [Rust](https://rustup.rs) 1.92 or later and a C compiler:
+
+```bash
+sudo apt install build-essential
+git clone https://github.com/hrushik98/bettrWrite.git
+cd bettrWrite
+cargo install --locked --path .
+~/.cargo/bin/bettrwrite setup
+```
+
+`setup` asks for your provider and API key ([get one from DeepSeek](https://platform.deepseek.com/api_keys) or [OpenAI](https://platform.openai.com/api-keys)), then starts bettrWrite now and at every login. On Wayland, see [Wayland](#wayland).
+
+**Coming from the old bash version?** `setup` imports your key and shortcuts and turns the old hotkeys off. The main hotkey moves from Ctrl+E to Ctrl+Alt+E, because Ctrl+E clashed with other apps.
+
+## Use
+
+Select some text, then press:
+
+| Hotkey | What it does |
+|---|---|
+| **Ctrl+Alt+E** | Fix grammar and spelling |
+| **Ctrl+Alt+Q** | Quick fix: faster, but misses more |
+| **Ctrl+Alt+Space** | Menu with all actions, or type your own instruction |
+| **Ctrl+Alt+Z** | Undo the last replacement (within 10 minutes) |
+
+The menu also has *shorten*, *make formal*, *translate to English* and *explain*. Pick with the arrow keys or Alt+1 to Alt+9, or type what you want: "translate to Telugu", "3 bullet points", "make it rhyme".
+
+Hands off until the text is replaced, usually 2 to 5 seconds. Scrolling is fine.
+
+**In terminals**, the result is pasted at the cursor, because terminals can't replace selected text. Results with line breaks are only copied to your clipboard, since pasting them could run commands.
+
+## Settings
+
+Everything is in `~/.config/bettrwrite/config.toml`, with comments. Changes apply to the next key press. After changing a hotkey, run `bettrwrite setup --yes`.
+
+Change these lines under `[general]`:
+
+```toml
+provider = "deepseek"
+# Tried in order when that one can't be reached. Your text is sent to them too.
+fallback = ["ollama"]
+mode = "careful"        # or "fast"
+preview = true          # show the changes and ask before replacing
+dictionary = ["bettrWrite", "Cynchrony"]   # never change these
+```
+
+Add your own actions at the end of the file:
+
+```toml
+[[actions]]
+id = "friendly"
+name = "Make it friendlier"
+prompt = "Rewrite the text so it sounds warm and friendly. Keep it about as long."
+hotkey = "ctrl+alt+g"
+```
+
+An action can also set its own `mode`, `preview` and `provider` (then `fallback` isn't used for it), or `output = "show"` to read the answer in a window.
+
+### Other providers
+
+Any service with an OpenAI-compatible API works. Add it, then set `provider = "openrouter"` under `[general]`:
+
+```toml
+[providers.openrouter]
+kind = "openai"
+base_url = "https://openrouter.ai/api/v1"
+model = "the model's name"
+api_key = "your key"
+```
+
+The address has to start with `https://`, unless it's on your own computer or needs no key.
+
+## Wayland
+
+Wayland doesn't let apps listen for hotkeys, so you add them in your desktop's settings. The commands are `bettrwrite run fix`, `bettrwrite menu` and `bettrwrite undo`.
+
+Install `wl-clipboard`, plus `wtype` on Sway and Hyprland or `ydotool` on GNOME and KDE.
+
+<details>
+<summary><b>GNOME</b></summary>
+
+Settings → Keyboard → View and Customize Shortcuts → Custom Shortcuts. Add one shortcut per command. Then [allow ydotool to press keys](#ydotool).
+</details>
+
+<details>
+<summary><b>KDE Plasma</b></summary>
+
+System Settings → Keyboard → Shortcuts → Add New → Command or Script. Add one per command and assign the keys. Then [allow ydotool to press keys](#ydotool).
+</details>
+
+<details>
+<summary><b>Sway</b></summary>
+
+In `~/.config/sway/config`:
+
+```
+bindsym Ctrl+Alt+e exec bettrwrite run fix
+bindsym Ctrl+Alt+space exec bettrwrite menu
+bindsym Ctrl+Alt+z exec bettrwrite undo
+```
+</details>
+
+<details>
+<summary><b>Hyprland</b></summary>
+
+In `~/.config/hypr/hyprland.lua` (0.55 or later):
+
+```lua
+hl.bind("CTRL + ALT + E", hl.dsp.exec_cmd("bettrwrite run fix"))
+hl.bind("CTRL + ALT + SPACE", hl.dsp.exec_cmd("bettrwrite menu"))
+hl.bind("CTRL + ALT + Z", hl.dsp.exec_cmd("bettrwrite undo"))
+```
+
+In `hyprland.conf` for older versions: `bind = CTRL ALT, E, exec, bettrwrite run fix`
+</details>
+
+#### ydotool
+
+GNOME and KDE only accept key presses from a virtual keyboard device. This gives your user access to it, which also means any program you run can press keys:
+
+```bash
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-uinput.rules
+```
+
+Restart afterwards. With ydotool 1.0 or later, also run `systemctl --user enable --now ydotool`.
+
+**Tested on:** X11 with XFCE, Sway, and GNOME's compositor. KDE and Hyprland should work but haven't been tested. Wayland shows programs less than X11 does, so bettrWrite can't notice typing and clicks there, and on GNOME and KDE not even a switch to another window. Copied rich text comes back as plain text. In single-line fields of GTK 4 apps on Wayland, text selected with Shift and the arrow keys looks empty to other programs, so select it with Ctrl+A. For the same reason, undo puts the original on the clipboard there.
+
+## Privacy
+
+The text you select is sent to the provider you chose, and to those in `fallback` if you add any. For text that must stay on your computer, use Ollama: an action with `provider = "ollama"` never goes anywhere else, whatever `fallback` says. API keys are stored in `config.toml`, which only your user can read. The last replaced text is kept in memory-backed storage for undo, until you log out.
+
+## If something doesn't work
+
+- **Nothing happens when you press a hotkey:** run `bettrwrite setup --yes`. It starts bettrWrite again and lists hotkeys that don't work, for example because another program uses them. Pick others in `config.toml`.
+- **"No text selected in this window":** select the text again. Some apps lose the selection when they lose focus.
+- **Test your provider and key:** `bettrwrite setup --check --yes`.
+- Errors appear as a notification and in `~/.local/state/bettrwrite/error.log`.
+
+## Uninstall
+
+```bash
+bettrwrite uninstall           # add --purge to delete your settings and the old bash version too
+sudo apt remove bettrwrite     # or: cargo uninstall bettrwrite
+```
+
+## Develop
+
+```bash
+cargo test
+```
+
+The desktop tests run on private virtual displays and need `xvfb xfwm4 zenity xclip xdotool dbus-daemon`, plus `sway wl-clipboard wtype` for Wayland. Missing tools mean skipped tests.
+
+## License
+
+[MIT](LICENSE)

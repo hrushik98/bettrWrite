@@ -22,3 +22,5 @@ Desktop.ini
 .vscode/
 *.sublime-project
 *.sublime-workspace
+# Rust
+/target
