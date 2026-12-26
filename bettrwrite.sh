@@ -35,10 +35,13 @@ model=$(echo "$shortcut_config" | jq -r '.model')
 system_prompt=$(echo "$shortcut_config" | jq -r '.prompt')
 ollama_options=$(echo "$shortcut_config" | jq -r '.ollama_options // {}')
 openai_options=$(echo "$shortcut_config" | jq -r '.openai_options // {}')
+deepseek_options=$(echo "$shortcut_config" | jq -r '.deepseek_options // {}')
 
 # Extract global settings
 ollama_base_url=$(jq -r '.settings.ollama_base_url // "http://localhost:11434"' "$CONFIG_FILE")
 openai_api_key_from_config=$(jq -r '.settings.openai_api_key // ""' "$CONFIG_FILE")
+deepseek_base_url=$(jq -r '.settings.deepseek_base_url // "https://api.deepseek.com"' "$CONFIG_FILE")
+deepseek_api_key_from_config=$(jq -r '.settings.deepseek_api_key // ""' "$CONFIG_FILE")
 
 # --- Helper Functions ---
 log_error() {
@@ -102,6 +105,36 @@ if [ "$backend" == "openai" ]; then
              error_message="Failed to extract corrected text from OpenAI response."
              log_error "OpenAI Response: $response"
          fi
+    fi
+
+elif [ "$backend" == "deepseek" ]; then
+    # --- DeepSeek Logic (OpenAI-compatible API) ---
+    # The key saved in the config wins; the environment variable is the fallback.
+    API_KEY="${deepseek_api_key_from_config:-$DEEPSEEK_API_KEY}"
+    if [ -z "$API_KEY" ]; then
+        notify_error "DeepSeek API key not configured."
+        exit 1
+    fi
+
+    # jq --arg does the JSON escaping, so the raw selection is passed here
+    payload=$(jq -n --arg sys_prompt "$system_prompt" --arg user_text "$selected_text" --arg model "$model" --argjson options "$deepseek_options" \
+     '{ model: $model, messages: [ {role: "system", content: $sys_prompt}, {role: "user", content: $user_text} ] } + $options' )
+
+    response=$(curl -sS --max-time 60 "$deepseek_base_url/chat/completions" \
+      -H "Content-Type: application/json" \
+      -H "Authorization: Bearer $API_KEY" \
+      -d "$payload" 2>&1)
+
+    # Check for API errors
+    if echo "$response" | jq -e '.error' > /dev/null 2>&1; then
+        error_message=$(echo "$response" | jq -r '.error.message // "Unknown DeepSeek error"')
+    else
+        # Extract corrected text
+        corrected_text=$(echo "$response" | jq -r '.choices[0].message.content // empty' 2>/dev/null)
+        if [ -z "$corrected_text" ]; then
+            error_message="Failed to get text from DeepSeek. See $LOG_FILE."
+            log_error "DeepSeek Response: $response"
+        fi
     fi
 
 elif [ "$backend" == "ollama" ]; then

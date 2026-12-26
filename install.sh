@@ -7,7 +7,7 @@ RED='\033[0;31m'
 NC='\033[0m' # No Color
 
 echo -e "${GREEN}bettrWrite Enhanced Installer${NC}"
-echo "This script will install the bettrWrite tool with OpenAI and/or Ollama support."
+echo "This script will install the bettrWrite tool with OpenAI, DeepSeek and/or Ollama support."
 
 # Check if running as root
 if [ "$(id -u)" -eq 0 ]; then
@@ -57,8 +57,11 @@ chmod +x "$SCRIPT_DEST" || { echo -e "${RED}Failed to make script executable${NC
 echo -e "\n${YELLOW}Backend Configuration${NC}"
 
 openai_enabled=false
+deepseek_enabled=false
 ollama_enabled=false
 openai_api_key="YOUR_OPENAI_API_KEY_OR_NULL"
+deepseek_api_key=""
+deepseek_model="deepseek-flash"
 ollama_model=""
 ollama_base_url="http://localhost:11434" # Default Ollama URL
 
@@ -76,6 +79,18 @@ if [[ -z "$configure_openai_prompt" || "$configure_openai_prompt" =~ ^[Yy]$ ]]; 
     fi
 else
     echo "Skipping OpenAI configuration."
+fi
+
+# Ask about DeepSeek (Default Yes)
+read -p "Configure DeepSeek backend? (Y/n): " configure_deepseek_prompt
+if [[ -z "$configure_deepseek_prompt" || "$configure_deepseek_prompt" =~ ^[Yy]$ ]]; then
+    deepseek_enabled=true
+    read -s -p "Enter your DeepSeek API key (hidden; leave blank to use DEEPSEEK_API_KEY from the environment): " deepseek_api_key
+    echo
+    read -p "DeepSeek model [$deepseek_model]: " temp_model
+    deepseek_model="${temp_model:-$deepseek_model}"
+else
+    echo "Skipping DeepSeek configuration."
 fi
 
 # Ask about Ollama (Default Yes)
@@ -145,8 +160,8 @@ else
 fi
 
 # Check if at least one backend was enabled
-if ! $openai_enabled && ! $ollama_enabled; then
-    echo -e "${RED}No backend (OpenAI or Ollama) was successfully configured. Installation aborted.${NC}"
+if ! $openai_enabled && ! $deepseek_enabled && ! $ollama_enabled; then
+    echo -e "${RED}No backend (OpenAI, DeepSeek or Ollama) was successfully configured. Installation aborted.${NC}"
     echo "Please run the installer again or configure $CONFIG_FILE manually."
     # Clean up potentially created files/dirs
     rm -f "$SCRIPT_DEST"
@@ -164,24 +179,25 @@ default_backend=""
 default_model=""
 
 # Choose backend+model for the default shortcut
-if $ollama_enabled && $openai_enabled; then
-    read -p "Use Ollama or OpenAI for the default shortcut? (ollama/openai) [ollama]: " backend_choice
-    if [[ "$backend_choice" == "openai" ]]; then
-        default_backend="openai"
-        default_model="gpt-4o" # Or prompt for specific model? Keep simple for now.
-    else
-        default_backend="ollama"
-        default_model="$ollama_model"
+enabled_backends=()
+$ollama_enabled && enabled_backends+=("ollama")
+$deepseek_enabled && enabled_backends+=("deepseek")
+$openai_enabled && enabled_backends+=("openai")
+
+default_backend="${enabled_backends[0]}"
+if [ "${#enabled_backends[@]}" -gt 1 ]; then
+    read -p "Backend for the default shortcut? (${enabled_backends[*]}) [$default_backend]: " backend_choice
+    if [[ -n "$backend_choice" && " ${enabled_backends[*]} " == *" $backend_choice "* ]]; then
+        default_backend="$backend_choice"
     fi
-elif $ollama_enabled; then
-    default_backend="ollama"
-    default_model="$ollama_model"
-    echo "Default shortcut will use Ollama ($ollama_model)."
-else # Only OpenAI enabled
-    default_backend="openai"
-    default_model="gpt-4o"
-     echo "Default shortcut will use OpenAI (gpt-4o)."
 fi
+
+case "$default_backend" in
+    ollama)   default_model="$ollama_model" ;;
+    deepseek) default_model="$deepseek_model" ;;
+    openai)   default_model="gpt-4o" ;;
+esac
+echo "Default shortcut will use $default_backend ($default_model)."
 
 # Ask to customize
 read -p "Customize the default shortcut keys and prompt? (Current: '$default_keys' for grammar correction) (y/N): " customize_shortcut
@@ -211,9 +227,13 @@ fi
 # --- Create Configuration File ---
 echo -e "\n${YELLOW}Creating configuration file...${NC}"
 
+# The config can hold API keys, so keep it readable only by this user
+touch "$CONFIG_FILE" && chmod 600 "$CONFIG_FILE"
+
 # Create config JSON using jq
 jq -n \
   --arg key "$openai_api_key" \
+  --arg deepseek_key "$deepseek_api_key" \
   --arg ollama_url "$ollama_base_url" \
   --argjson shortcuts "[
     {
@@ -223,10 +243,11 @@ jq -n \
       \"model\": \"$default_model\",
       \"prompt\": \"$default_prompt\",
       \"ollama_options\": { \"temperature\": 0.3 },
-      \"openai_options\": { \"temperature\": 0.3 }
+      \"openai_options\": { \"temperature\": 0.3 },
+      \"deepseek_options\": { \"temperature\": 0.3, \"thinking\": { \"type\": \"enabled\" }, \"reasoning_effort\": \"low\" }
     }
   ]" \
-'{ settings: { openai_api_key: $key, ollama_base_url: $ollama_url }, shortcuts: $shortcuts }' > "$CONFIG_FILE" || {
+'{ settings: { openai_api_key: $key, deepseek_api_key: $deepseek_key, ollama_base_url: $ollama_url }, shortcuts: $shortcuts }' > "$CONFIG_FILE" || {
     echo -e "${RED}Failed to create configuration file $CONFIG_FILE${NC}"; exit 1;
 }
 
