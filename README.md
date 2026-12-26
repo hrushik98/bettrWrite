@@ -75,7 +75,7 @@ prompt = "Rewrite the text so it sounds warm and friendly. Keep it about as long
 hotkey = "ctrl+alt+g"
 ```
 
-An action can also set its own `provider`, `mode` and `preview`, or `output = "show"` to read the answer in a window.
+An action can also set its own `mode`, `preview` and `provider` (then `fallback` isn't used for it), or `output = "show"` to read the answer in a window.
 
 ### Other providers
 
@@ -88,6 +88,8 @@ base_url = "https://openrouter.ai/api/v1"
 model = "the model's name"
 api_key = "your key"
 ```
+
+The address has to start with `https://`, unless it's on your own computer or needs no key.
 
 ## Wayland
 
@@ -147,7 +149,7 @@ Restart afterwards. With ydotool 1.0 or later, also run `systemctl --user enable
 
 ## Privacy
 
-The text you select is sent to the provider you chose, and to those in `fallback` if you add any. For text that must stay on your computer, use Ollama. API keys are stored in `config.toml`, which only your user can read. The last replaced text is kept in memory-backed storage for undo, until you log out.
+The text you select is sent to the provider you chose, and to those in `fallback` if you add any. For text that must stay on your computer, use Ollama: an action with `provider = "ollama"` never goes anywhere else, whatever `fallback` says. API keys are stored in `config.toml`, which only your user can read. The last replaced text is kept in memory-backed storage for undo, until you log out.
 
 ## If something doesn't work
 
@@ -159,7 +161,7 @@ The text you select is sent to the provider you chose, and to those in `fallback
 ## Uninstall
 
 ```bash
-bettrwrite uninstall           # add --purge to delete your settings too
+bettrwrite uninstall           # add --purge to delete your settings and the old bash version too
 sudo apt remove bettrwrite     # or: cargo uninstall bettrwrite
 ```
 
