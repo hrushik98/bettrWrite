@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-use super::{Clipboard, ClipboardItem, PasteKeys, Platform, Window};
+use super::{Clipboard, ClipboardItem, Hotkey, InputWatch, Offer, PasteKeys, Platform, Window};
 
 const TEXT: &str = "text/plain;charset=utf-8";
 const NO_WL_CLIPBOARD: &str = "Can't use the clipboard. Install the wl-clipboard package.";
@@ -31,12 +31,6 @@ impl Wayland {
 
     /// Hold `modifiers` and press `key` `count` times.
     fn press(&self, modifiers: &[&str], key: &str, count: usize) -> Result<()> {
-        // Nothing tells us which modifiers are held, and releasing them ourselves doesn't help:
-        // the compositor tracks them per keyboard. Sway keeps wtype's keyboard apart, but
-        // Hyprland, GNOME and KDE would add a held Alt to our Ctrl+V. We are started by the
-        // hotkey, so allow half a second from then for letting go. Usually the AI took longer.
-        sleep(Duration::from_millis(500).saturating_sub(self.started.elapsed()));
-
         // GNOME has no clipboard access for background programs, so wl-copy briefly opens a
         // window to get it. Let the focus return before pressing keys. The same goes for our own
         // windows wherever `activate` can't check.
@@ -69,6 +63,23 @@ impl Wayland {
             ),
             _ => Ok(()),
         }
+    }
+}
+
+/// Stands in for what Wayland doesn't tell.
+struct Unknown;
+
+impl InputWatch for Unknown {
+    fn touched(&self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+impl Offer for Unknown {
+    fn was_fetched(&self, _timeout: Duration) -> Result<bool> {
+        // Apps usually fetch the text right after the key press
+        sleep(Duration::from_secs(1));
+        Ok(true)
     }
 }
 
@@ -151,6 +162,38 @@ impl Platform for Wayland {
 
     fn set_clipboard_text(&self, text: &str) -> Result<()> {
         wl_copy(&["--type", TEXT], text.as_bytes())
+    }
+
+    fn selection_belongs_to(&self, _window: &Window) -> Result<bool> {
+        // Unlike on X11, only the focused app can set the selection, but it isn't told apart
+        Ok(true)
+    }
+
+    fn selection_id(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    fn watch_input(&self, _hotkeys: &[Hotkey]) -> Result<Box<dyn InputWatch>> {
+        // Wayland doesn't let programs see input meant for others
+        Ok(Box::new(Unknown))
+    }
+
+    fn offer_text(&self, text: &str, _window: Option<&Window>) -> Result<Box<dyn Offer>> {
+        self.set_clipboard_text(text)?;
+        Ok(Box::new(Unknown))
+    }
+
+    fn wait_for_keys(&self) -> Result<()> {
+        // Nothing tells us which modifiers are held, and releasing them ourselves doesn't help:
+        // the compositor tracks them per keyboard. Sway keeps wtype's keyboard apart, but
+        // Hyprland, GNOME and KDE would add a held Alt to our Ctrl+V. We are started by the
+        // hotkey, so allow half a second from then for letting go. Usually the AI took longer.
+        sleep(Duration::from_millis(500).saturating_sub(self.started.elapsed()));
+        Ok(())
+    }
+
+    fn deselect(&self) -> Result<()> {
+        self.press(&[], "Right", 1)
     }
 
     fn paste(&self, keys: PasteKeys) -> Result<()> {

@@ -198,6 +198,11 @@ fn api_key(name: &str, provider: &Provider, env: Env) -> Result<Option<String>, 
     }
 }
 
+/// Whether a request can work at all, as far as the key goes.
+pub fn has_key(name: &str, provider: &Provider) -> bool {
+    api_key(name, provider, &|variable| std::env::var(variable).ok()).is_ok()
+}
+
 pub fn is_valid_key(key: &str) -> bool {
     !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic())
 }

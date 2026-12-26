@@ -33,8 +33,8 @@ struct Window {
     view: View,
     desktop: Desktop,
     focus: Focus,
-    /// When this window first got the keyboard
-    focused_at: Option<Instant>,
+    /// When this window got the keyboard, or the last key meant for another app
+    quiet_since: Option<Instant>,
 }
 
 const STRAY_KEYS: Duration = Duration::from_millis(500);
@@ -83,7 +83,7 @@ pub fn run(request: Request) -> Result<()> {
             view,
             desktop,
             focus: Focus::default(),
-            focused_at: None,
+            quiet_since: None,
         };
         Ok(Box::new(window) as Box<dyn App>)
     };
@@ -95,14 +95,16 @@ impl App for Window {
     /// Runs before egui sees the keys, which would otherwise use Escape, Tab and the arrows to
     /// move the focus between widgets.
     fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
-        if input.focused {
-            let focused_at = *self.focused_at.get_or_insert_with(Instant::now);
-            // The preview opens at a moment the user can't foresee, so an Enter right away was
-            // meant for the app they were typing in
-            if matches!(self.view, View::Preview(_)) && focused_at.elapsed() < STRAY_KEYS {
-                input
-                    .events
-                    .retain(|event| !matches!(event, Event::Key { .. } | Event::Text(_)));
+        // The preview opens at a moment the user can't foresee, so keys belong to the app they
+        // were typing in until there was a pause
+        if matches!(self.view, View::Preview(_)) && input.focused {
+            let is_key = |event: &Event| matches!(event, Event::Key { .. } | Event::Text(_));
+            let quiet_since = *self.quiet_since.get_or_insert_with(Instant::now);
+            if quiet_since.elapsed() < STRAY_KEYS {
+                if input.events.iter().any(is_key) {
+                    self.quiet_since = Some(Instant::now());
+                }
+                input.events.retain(|event| !is_key(event));
             }
         }
         let response = match &mut self.view {

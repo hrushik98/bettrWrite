@@ -428,10 +428,13 @@ mod tests {
             action("b")
         );
         assert_eq!(press_with(&mut menu, Key::Num3, Modifiers::ALT), None);
-        assert_eq!(press(&mut menu, Key::Num2), None);
-        let mut events = vec![Event::Text("2".into())];
+        let two = vec![
+            window::tests::key(Key::Num2, Modifiers::NONE),
+            Event::Text("2".into()),
+        ];
+        let mut events = two.clone();
         assert_eq!(menu.handle(&mut events), None);
-        assert_eq!(events, [Event::Text("2".into())], "typed into the field");
+        assert_eq!(events, two, "typed into the field");
     }
 
     #[test]
@@ -440,16 +443,11 @@ mod tests {
         let enter = window::tests::key(Key::Enter, Modifiers::NONE);
         let mut events = vec![Event::Text("a".into()), Event::Text("1".into()), enter];
         assert_eq!(menu.handle(&mut events), None);
-        assert_eq!(events, [Event::Text("a".into())]);
-
-        typed(&mut menu, "a");
-        events.clear();
-        assert!(menu.has_postponed());
-        assert_eq!(menu.handle(&mut events), None);
-        assert_eq!(events, [Event::Text("1".into())]);
+        assert_eq!(events, [Event::Text("a".into()), Event::Text("1".into())]);
 
         typed(&mut menu, "a1");
         events.clear();
+        assert!(menu.has_postponed());
         let custom = Some(Response::Custom("a1".into()));
         assert_eq!(menu.handle(&mut events), custom);
     }

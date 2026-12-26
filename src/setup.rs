@@ -17,6 +17,8 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::config::{self, Config, Mode, ProviderKind};
+use crate::engine;
+use crate::platform::{self, Hotkey};
 use crate::provider;
 use prompt::Prompt;
 
@@ -63,6 +65,7 @@ struct Context {
     runtime_dir: Option<PathBuf>,
     program: PathBuf,
     env: fn(&str) -> Option<String>,
+    check_hotkeys: fn(&[Hotkey]) -> Result<Vec<(String, String)>>,
 }
 
 impl Context {
@@ -78,6 +81,7 @@ impl Context {
             runtime_dir: env("XDG_RUNTIME_DIR").map(PathBuf::from),
             program: std::env::current_exe().context("Can't find the bettrwrite program")?,
             env,
+            check_hotkeys: platform::check_hotkeys,
         })
     }
 
@@ -147,28 +151,57 @@ fn run_setup(ctx: &Context, args: &SetupArgs, key: Option<String>, prompt: &Prom
     choose_provider(&mut config, args, key, existing.is_none(), prompt, ctx.env)?;
     config::validate(&config, &file)?;
 
-    let text = match &existing {
-        Some(text) => config::update(text, &config, &file)?,
-        None => config::render(&config),
-    };
     config::create_private_dir(&ctx.config_dir())?;
-    config::write_atomic(&file, text.as_bytes(), 0o600)?;
+    let save = |config: &Config| {
+        let text = match &existing {
+            Some(text) => config::update(text, config, &file)?,
+            None => config::render(config),
+        };
+        config::write_atomic(&file, text.as_bytes(), 0o600)
+    };
+    save(&config)?;
     println!("Saved {}", file.display());
 
     // The settings are safe now, so report problems but do the remaining steps
     let mut problems = Vec::new();
-    if args.check || (prompt.interactive && prompt.confirm("Try it with a tiny request?", true)?) {
-        match check(&config) {
-            Ok(message) => println!("{message}"),
-            Err(e) => {
-                let problem = format!("The settings are saved, but the test failed: {e:#}");
-                if args.check {
-                    problems.push(problem);
-                } else {
-                    println!("{problem}");
+    // Shown last, so it isn't overlooked
+    let mut warning = None;
+    let name = config.general.provider.clone();
+    let has_key = provider::has_key(&name, &config.providers[&name]);
+    if args.check
+        || (prompt.interactive && has_key && prompt.confirm("Try it with a tiny request?", true)?)
+    {
+        loop {
+            let error = match check(&config) {
+                Ok(message) => {
+                    println!("{message}");
+                    break;
+                }
+                Err(error) => error,
+            };
+            if prompt.interactive && error.to_string().contains("refused the API key") {
+                println!("{error:#}");
+                let question = "Another API key (hidden, press Enter to skip)";
+                let key = prompt.secret(question)?;
+                if provider::is_valid_key(&key) {
+                    set_key(&mut config, &name, key);
+                    save(&config)?;
+                    continue;
                 }
             }
+            let problem = format!("The settings are saved, but the test failed: {error:#}");
+            if args.check {
+                problems.push(problem);
+            } else {
+                warning = Some(problem);
+            }
+            break;
         }
+    } else if !has_key {
+        warning = Some(format!(
+            "bettrWrite can't work yet: there is no API key for {name}. \
+             Run `bettrwrite setup` again to enter one."
+        ));
     }
     match xbindkeys::retire(&ctx.home) {
         Ok(done) => done.iter().for_each(|line| println!("{line}")),
@@ -176,14 +209,37 @@ fn run_setup(ctx: &Context, args: &SetupArgs, key: Option<String>, prompt: &Prom
     }
     if ctx.is_wayland() {
         print_wayland_help(ctx);
-    } else if let Err(e) = start_at_login(ctx, args.no_start) {
-        problems.push(format!("{e:#}"));
+    } else {
+        match start_at_login(ctx, args.no_start, &config) {
+            Ok(unavailable) => print_hotkeys(&config, &unavailable),
+            Err(e) => problems.push(format!("{e:#}")),
+        }
     }
     ensure!(problems.is_empty(), problems.join("\n"));
-    if !ctx.is_wayland() {
-        print_hotkeys(&config);
+    if let Some(warning) = warning {
+        println!("\n{warning}");
     }
     Ok(())
+}
+
+/// Imported shortcuts can have a copy of the provider with another model, so change those too.
+fn set_key(config: &mut Config, name: &str, key: String) {
+    let before = config.providers[name].clone();
+    for provider in config.providers.values_mut() {
+        if (&provider.base_url, &provider.api_key, &provider.api_key_env)
+            == (&before.base_url, &before.api_key, &before.api_key_env)
+        {
+            provider.api_key = Some(key.clone());
+        }
+    }
+}
+
+fn key_page(name: &str) -> Option<&'static str> {
+    match name {
+        "deepseek" => Some("https://platform.deepseek.com/api_keys"),
+        "openai" => Some("https://platform.openai.com/api-keys"),
+        _ => None,
+    }
 }
 
 /// The defaults, with the settings of the shell script version if there are any.
@@ -244,7 +300,10 @@ fn choose_provider(
             "Unknown provider \"{name}\". Use one of: {list}. \
              Others can be added to config.toml by hand."
         );
-        println!("Please enter one of: {list}");
+        println!(
+            "Please enter one of: {list}\n\
+             For another service, press Ctrl+C and see \"Other providers\" in the README."
+        );
     };
     let is_new = is_new || name != *current;
     config.general.provider.clone_from(&name);
@@ -306,6 +365,9 @@ fn choose_provider(
                 } else {
                     "press Enter to skip"
                 };
+                if let Some(page) = key_page(&name).filter(|_| provider.api_key.is_none()) {
+                    println!("Get an API key at {page}");
+                }
                 loop {
                     let key = prompt.secret(&format!("API key for {name} (hidden, {enter})"))?;
                     if key.is_empty() {
@@ -386,7 +448,8 @@ fn check(config: &Config) -> Result<String> {
     Ok(format!("It works: {name} answered in {seconds:.1} s"))
 }
 
-fn start_at_login(ctx: &Context, no_start: bool) -> Result<()> {
+/// Returns the hotkeys that don't work, with the reason.
+fn start_at_login(ctx: &Context, no_start: bool, config: &Config) -> Result<Vec<(String, String)>> {
     let file = ctx.autostart_file();
     let folder = file.parent().context("Not a file path")?;
     fs::create_dir_all(folder).with_context(|| format!("Can't create {}", folder.display()))?;
@@ -394,19 +457,21 @@ fn start_at_login(ctx: &Context, no_start: bool) -> Result<()> {
     println!("bettrWrite starts when you log in ({})", file.display());
 
     if no_start {
-        return Ok(());
+        return Ok(Vec::new());
     }
     if (ctx.env)("DISPLAY").is_none() {
         println!("There is no desktop here, so the hotkeys work from the next login");
-        return Ok(());
+        return Ok(Vec::new());
     }
     let lock = ctx.lock_file()?;
     process::stop_daemon(&lock)?;
+    // Just for information: the daemon reports the same
+    let unavailable = (ctx.check_hotkeys)(&engine::hotkeys(config)).unwrap_or_default();
     let mut command = Command::new(&ctx.program);
     command.arg("daemon").current_dir(&ctx.home);
     process::start_daemon(command, &lock)?;
     println!("bettrWrite is running");
-    Ok(())
+    Ok(unavailable)
 }
 
 fn desktop_entry(program: &Path) -> Result<String> {
@@ -436,7 +501,7 @@ fn desktop_entry(program: &Path) -> Result<String> {
     ))
 }
 
-fn print_hotkeys(config: &Config) {
+fn print_hotkeys(config: &Config, unavailable: &[(String, String)]) {
     println!("\nSelect text in any app and press:");
     let actions = config
         .actions
@@ -448,7 +513,11 @@ fn print_hotkeys(config: &Config) {
     ];
     for (hotkey, name) in actions.chain(general) {
         if let Some(hotkey) = hotkey {
-            println!("  {hotkey:<16} {name}");
+            let problem = unavailable.iter().find(|(keys, _)| keys == hotkey);
+            let problem = problem.map_or(String::new(), |(_, reason)| {
+                format!("  (doesn't work: {reason})")
+            });
+            println!("  {hotkey:<16} {name}{problem}");
         }
     }
 }
@@ -463,6 +532,16 @@ fn print_wayland_help(ctx: &Context) {
          If a shortcut does nothing, use the full path: {}",
         ctx.program.display()
     );
+    let installed = |tool: &str| {
+        let path = (ctx.env)("PATH").unwrap_or_default();
+        std::env::split_paths(&path).any(|dir| dir.join(tool).is_file())
+    };
+    if !installed("wl-copy") {
+        println!("\nInstall the wl-clipboard package too. bettrWrite needs it.");
+    }
+    if !installed("wtype") && !installed("ydotool") {
+        println!("\nInstall wtype too, or ydotool on GNOME and KDE. bettrWrite needs it to paste.");
+    }
 }
 
 fn run_uninstall(ctx: &Context, args: &UninstallArgs, prompt: &Prompt) -> Result<()> {

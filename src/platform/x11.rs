@@ -228,6 +228,24 @@ impl Platform for X11 {
         keyboard::paste(&self.conn, self.root, keys)
     }
 
+    fn selection_belongs_to(&self, _: &Window) -> Result<bool> {
+        todo!()
+    }
+    fn selection_id(&self) -> Result<Option<String>> {
+        todo!()
+    }
+    fn watch_input(&self, _: &[Hotkey]) -> Result<Box<dyn super::InputWatch>> {
+        todo!()
+    }
+    fn offer_text(&self, _: &str, _: Option<&Window>) -> Result<Box<dyn super::Offer>> {
+        todo!()
+    }
+    fn wait_for_keys(&self) -> Result<()> {
+        todo!()
+    }
+    fn deselect(&self) -> Result<()> {
+        todo!()
+    }
     fn select_back(&self, count: usize) -> Result<()> {
         keyboard::select_back(&self.conn, self.root, count)
     }

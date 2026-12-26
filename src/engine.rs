@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
 
@@ -21,6 +22,10 @@ use crate::ui::{self, MenuItem, Request, Response};
 /// Undo selects the replaced text with one Shift+Left per character, so keep it bounded.
 const MAX_UNDO_CHARS: usize = 2000;
 const UNDO_WINDOW: Duration = Duration::from_secs(10 * 60);
+/// How many characters undo selects before it checks that they are the right ones
+const UNDO_BATCH: usize = 50;
+/// How long a busy app may take to fetch the pasted text
+const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Everything outside the desktop itself, so tests can stand in for it.
 trait Host {
@@ -63,6 +68,16 @@ impl Host for Desktop<'_> {
 
 /// Show a notification, replacing `previous`. Returns its id.
 fn show_notification(message: &str, previous: Option<u32>) -> Option<u32> {
+    // A notification service that hangs must not hold up the work
+    let (sender, receiver) = mpsc::channel();
+    let message = message.to_owned();
+    std::thread::spawn(move || sender.send(send_notification(&message, previous)));
+    receiver
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap_or(previous)
+}
+
+fn send_notification(message: &str, previous: Option<u32>) -> Option<u32> {
     let mut notification = notify_rust::Notification::new();
     notification
         .appname("bettrWrite")
@@ -106,7 +121,7 @@ pub fn menu() -> Result<()> {
 }
 
 pub fn undo() -> Result<()> {
-    with_desktop(|platform, host| undo_last(platform, host))
+    with_desktop(|platform, host| undo_last(platform, host, &host.config))
 }
 
 /// Set up one hotkey press, and report any error as a notification.
@@ -219,11 +234,25 @@ fn process(
     config: &Config,
     action: Option<Action>,
 ) -> Result<()> {
+    let input = platform.watch_input(&hotkeys(config))?;
     let target = platform.active_window()?;
     let selection = platform.selection()?;
     let (leading, text, trailing) = split_whitespace(&selection);
     if text.is_empty() {
         host.notify("No text selected.");
+        return Ok(());
+    }
+    if let Some(window) = &target
+        && !platform.selection_belongs_to(window)?
+    {
+        host.notify("No text selected in this window.");
+        return Ok(());
+    }
+    // Browsers go on reporting text as selected after it was replaced
+    let selection_id = platform.selection_id()?;
+    let last_id_path = host.state_dir().join("last-selection");
+    if selection_id.is_some() && std::fs::read_to_string(&last_id_path).ok() == selection_id {
+        host.notify("That text was already replaced. Select the text again to go on.");
         return Ok(());
     }
 
@@ -253,7 +282,9 @@ fn process(
     let mode = action.mode.unwrap_or(config.general.mode);
     let system = system_prompt(&action, &config.general.dictionary, text);
     let reply = host.complete(provider, mode, &system, text)?;
-    let answer = reply.text.trim();
+    // Many apps drop everything after a NUL
+    let answer = reply.text.replace('\0', "");
+    let answer = answer.trim();
     if answer.is_empty() {
         bail!("{} sent an empty reply.", reply.provider);
     }
@@ -301,12 +332,6 @@ fn process(
         let _ = platform.activate(window);
     }
 
-    if platform.active_window()? != target || platform.selection()? != selection {
-        platform.set_clipboard_text(&result)?;
-        host.notify("The window or selection changed, so nothing was replaced. The result is on your clipboard.");
-        return Ok(());
-    }
-
     let terminal = target.as_ref().is_some_and(is_terminal);
     if terminal && result.trim_end().chars().any(char::is_control) {
         // A pasted line break could run a command
@@ -314,13 +339,65 @@ fn process(
         host.notify("Not pasted, because line breaks can run commands in a terminal. The result is on your clipboard.");
         return Ok(());
     }
+    if target.as_ref().is_some_and(lacks_paste_keys) {
+        platform.set_clipboard_text(result.trim_end())?;
+        host.notify(
+            "The result is on your clipboard. This terminal has no usual keys for pasting.",
+        );
+        return Ok(());
+    }
 
     let pasted = if terminal { result.trim_end() } else { &result };
-    paste_and_restore(platform, host, pasted, terminal)?;
-    if terminal {
-        let _ = std::fs::remove_file(undo_path(host));
+    let still_there = || {
+        Ok(!input.touched()?
+            && platform.active_window()? == target
+            && platform.selection()? == selection)
+    };
+    let before_paste = || {
+        if terminal {
+            remove_undo(host);
+            Ok(())
+        } else {
+            save_undo(host, &selection, &result, target.clone())
+        }
+    };
+    let keys = if terminal {
+        PasteKeys::Terminal
     } else {
-        save_undo(host, &selection, &result, target)?;
+        PasteKeys::Normal
+    };
+    match paste_over(
+        platform,
+        pasted,
+        target.as_ref(),
+        keys,
+        &still_there,
+        &before_paste,
+    )? {
+        Pasted::Yes => {}
+        Pasted::Changed => {
+            host.notify("You typed, clicked or switched windows, so nothing was replaced. The result is on your clipboard.");
+            return Ok(());
+        }
+        Pasted::NotTaken => {
+            remove_undo(host);
+            host.notify("The app didn't take the text. The result is on your clipboard.");
+            return Ok(());
+        }
+        Pasted::ClipboardBusy => {
+            host.notify("Nothing was replaced, to keep what you copied.");
+            let request = Request::Show {
+                title: action.name.clone(),
+                text: answer.to_owned(),
+            };
+            if host.ask(&request)? == Response::Copy {
+                platform.set_clipboard_text(answer)?;
+            }
+            return Ok(());
+        }
+    }
+    if let Some(id) = selection_id {
+        let _ = write_private(&last_id_path, id.as_bytes());
     }
 
     let mut message = String::from(if terminal {
@@ -436,6 +513,7 @@ fn is_terminal(window: &Window) -> bool {
         "tilda",
         "tilix",
         "urxvt",
+        "uxterm",
         "warp",
         "wezterm",
         "xterm",
@@ -447,32 +525,68 @@ fn is_terminal(window: &Window) -> bool {
         || class.ends_with("-terminal-server")
 }
 
-/// Paste through the clipboard, then put back what the user had copied.
-fn paste_and_restore(
+/// Terminals that don't paste with Ctrl+Shift+V unless configured to.
+fn lacks_paste_keys(window: &Window) -> bool {
+    ["xterm", "uxterm", "urxvt"].contains(&window.class.to_lowercase().as_str())
+}
+
+#[derive(Debug, PartialEq)]
+enum Pasted {
+    Yes,
+    /// The user did something else meanwhile. The text is on the clipboard.
+    Changed,
+    /// The app didn't ask for the text. It is still on the clipboard.
+    NotTaken,
+    /// What the user copied can't be saved, or was copied just now, so the clipboard is untouched
+    ClipboardBusy,
+}
+
+/// Paste `text` over the selection through the clipboard, then put back what the user had
+/// copied. `still_there` tells whether the selection is still the one to replace.
+fn paste_over(
     platform: &dyn Platform,
-    host: &dyn Host,
     text: &str,
-    terminal: bool,
-) -> Result<()> {
-    let saved = platform.clipboard().unwrap_or_default();
-    platform.set_clipboard_text(text)?;
-    host.sleep(Duration::from_millis(100));
-    let keys = if terminal {
-        PasteKeys::Terminal
-    } else {
-        PasteKeys::Normal
+    window: Option<&Window>,
+    keys: PasteKeys,
+    still_there: &dyn Fn() -> Result<bool>,
+    before_paste: &dyn Fn() -> Result<()>,
+) -> Result<Pasted> {
+    // An app that doesn't answer can't be pasted into safely either
+    let still_there = || still_there().unwrap_or(false);
+    if !still_there() {
+        platform.set_clipboard_text(text)?;
+        return Ok(Pasted::Changed);
+    }
+    let Ok(saved) = platform.clipboard() else {
+        return Ok(Pasted::ClipboardBusy);
     };
+    if let Err(error) = platform.wait_for_keys() {
+        platform.set_clipboard_text(text)?;
+        return Err(error.context("Could not paste. The result is on your clipboard"));
+    }
+
+    let offer = platform.offer_text(text, window)?;
+    if platform.clipboard_text().ok().flatten().as_deref() != Some(text) {
+        return Ok(Pasted::ClipboardBusy);
+    }
+    // Everything above takes time, so this has to come right before the key press
+    if !still_there() {
+        return Ok(Pasted::Changed);
+    }
+    before_paste()?;
     platform
         .paste(keys)
         .context("Could not paste. The result is on your clipboard")?;
 
-    // Apps read the clipboard shortly after the key press
-    host.sleep(Duration::from_secs(1));
-    let ours = platform.clipboard_text()?.as_deref() == Some(text);
-    if ours && !saved.is_empty() {
-        platform.set_clipboard(&saved)?;
+    // Putting the old content back too early would paste that instead
+    if !offer.was_fetched(FETCH_TIMEOUT).unwrap_or(false) {
+        return Ok(Pasted::NotTaken);
     }
-    Ok(())
+    let ours = platform.clipboard_text().ok().flatten().as_deref() == Some(text);
+    if ours && !saved.is_empty() {
+        let _ = platform.set_clipboard(&saved);
+    }
+    Ok(Pasted::Yes)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -494,18 +608,27 @@ fn save_undo(host: &dyn Host, before: &str, after: &str, window: Option<Window>)
         window,
         at: SystemTime::now(),
     };
+    write_private(&undo_path(host), &serde_json::to_vec(&state)?)
+}
+
+fn remove_undo(host: &dyn Host) {
+    let _ = std::fs::remove_file(undo_path(host));
+}
+
+fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
         .write(true)
         .mode(0o600)
-        .open(undo_path(host))?;
-    file.write_all(&serde_json::to_vec(&state)?)?;
+        .open(path)?;
+    file.write_all(data)?;
     Ok(())
 }
 
 /// Select the text we pasted, check that it is what we pasted, and paste the original over it.
-fn undo_last(platform: &dyn Platform, host: &dyn Host) -> Result<()> {
+fn undo_last(platform: &dyn Platform, host: &dyn Host, config: &Config) -> Result<()> {
+    let input = platform.watch_input(&hotkeys(config))?;
     let state = std::fs::read(undo_path(host))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<UndoState>(&bytes).ok())
@@ -514,20 +637,54 @@ fn undo_last(platform: &dyn Platform, host: &dyn Host) -> Result<()> {
         host.notify("Nothing to undo.");
         return Ok(());
     };
-
-    let selected = platform.active_window()? == state.window
-        && state.after.graphemes(true).count() <= MAX_UNDO_CHARS
-        && (platform.selection()? == state.after || select_text(platform, host, &state.after)?);
-    if selected {
-        paste_and_restore(platform, host, &state.before, false)?;
-        host.notify("Your original text is back.");
-    } else {
-        platform.set_clipboard_text(&state.before)?;
+    if platform.active_window()? != state.window {
         host.notify(
-            "Couldn't find the replaced text at the cursor. Your original is on your clipboard.",
+            "Undo works in the window where the text was replaced. Go there and try again.",
         );
+        return Ok(());
     }
-    let _ = std::fs::remove_file(undo_path(host));
+
+    let not_found =
+        "Couldn't find the replaced text at the cursor. Your original is on your clipboard.";
+    let too_long = state.after.graphemes(true).count() > MAX_UNDO_CHARS;
+    platform.wait_for_keys()?;
+    if too_long || !select_text(platform, host, &state.after).unwrap_or(false) {
+        if !too_long {
+            // Or the next key press would delete whatever is selected now
+            platform.deselect()?;
+        }
+        platform.set_clipboard_text(&state.before)?;
+        host.notify(not_found);
+        return Ok(());
+    }
+
+    let still_there = || {
+        Ok(!input.touched()?
+            && platform.active_window()? == state.window
+            && platform.selection()? == state.after)
+    };
+    let window = state.window.as_ref();
+    let result = paste_over(
+        platform,
+        &state.before,
+        window,
+        PasteKeys::Normal,
+        &still_there,
+        &|| Ok(()),
+    );
+    if !matches!(result, Ok(Pasted::Yes)) && platform.active_window()? == state.window {
+        platform.deselect()?;
+    }
+    match result? {
+        Pasted::Yes => {
+            remove_undo(host);
+            host.notify("Your original text is back.");
+        }
+        Pasted::Changed | Pasted::NotTaken => host.notify(not_found),
+        Pasted::ClipboardBusy => {
+            host.notify("Nothing was undone, to keep what you copied. Try again.")
+        }
+    }
     Ok(())
 }
 
@@ -536,10 +693,18 @@ fn undo_last(platform: &dyn Platform, host: &dyn Host) -> Result<()> {
 /// Apps disagree on what one cursor step is in scripts like Telugu, so this goes by what
 /// they report as selected and adds the steps that are missing.
 fn select_text(platform: &dyn Platform, host: &dyn Host, text: &str) -> Result<bool> {
+    if platform.selection()? == text {
+        // The user selected it, and Shift+Left would shrink that. Go to its end instead.
+        platform.deselect()?;
+    }
     let mut missing = text;
     while !missing.is_empty() {
-        platform.select_back(missing.graphemes(true).count())?;
-        let selected = settled_selection(platform, host, text)?;
+        let steps = missing.graphemes(true).rev().take(UNDO_BATCH);
+        let length: usize = steps.clone().map(str::len).sum();
+        let expected = &text[missing.len() - length..];
+        let before = platform.selection()?;
+        platform.select_back(steps.count())?;
+        let selected = settled_selection(platform, host, &before, expected);
         match text.strip_suffix(selected.as_str()) {
             Some(rest) if rest.len() < missing.len() => missing = rest,
             _ => return Ok(false),
@@ -548,21 +713,27 @@ fn select_text(platform: &dyn Platform, host: &dyn Host, text: &str) -> Result<b
     Ok(true)
 }
 
-/// The selection once it is `expected` or has stopped changing.
-fn settled_selection(platform: &dyn Platform, host: &dyn Host, expected: &str) -> Result<String> {
-    let before = platform.selection()?;
-    let mut last = before.clone();
+/// The selection once it is `expected`, or has changed and stopped changing.
+fn settled_selection(
+    platform: &dyn Platform,
+    host: &dyn Host,
+    before: &str,
+    expected: &str,
+) -> String {
+    let mut last = before.to_owned();
     let mut unchanged = 0;
-    for _ in 0..20 {
-        if last == expected || (last != before && unchanged >= 4) {
-            break;
+    for _ in 0..40 {
+        // An error means that the app is still busy with the key presses
+        if let Ok(selection) = platform.selection() {
+            unchanged = if selection == last { unchanged + 1 } else { 0 };
+            last = selection;
+            if last == expected || (last != before && unchanged >= 4) {
+                break;
+            }
         }
         host.sleep(Duration::from_millis(50));
-        let selection = platform.selection()?;
-        unchanged = if selection == last { unchanged + 1 } else { 0 };
-        last = selection;
     }
-    Ok(last)
+    last
 }
 
 pub fn daemon() -> Result<()> {
@@ -636,9 +807,10 @@ pub fn hotkeys(config: &Config) -> Vec<Hotkey> {
 mod tests {
     use std::cell::RefCell;
     use std::collections::VecDeque;
+    use std::rc::Rc;
 
     use super::*;
-    use crate::platform::{Clipboard, ClipboardItem};
+    use crate::platform::{Clipboard, ClipboardItem, InputWatch, Offer};
 
     fn text_item(text: &str) -> Clipboard {
         vec![ClipboardItem {
@@ -661,9 +833,34 @@ mod tests {
         asked: RefCell<Vec<Request>>,
         sent: RefCell<Vec<(String, String)>>,
         notes: RefCell<Vec<String>>,
+        touched: Rc<Cell<bool>>,
+        /// The selection was made in another app
+        elsewhere: bool,
+        selection_id: RefCell<Option<String>>,
+        /// The app never fetches the pasted text
+        ignores_paste: bool,
+        clipboard_hangs: bool,
+        /// Runs once when the hotkey is let go of, just before pasting
+        at_last_moment: Cell<fn(&Fake)>,
         /// Runs while the provider is "working"
         meanwhile: fn(&Fake),
         dir: tempfile::TempDir,
+    }
+
+    struct FakeWatch(Rc<Cell<bool>>);
+
+    impl InputWatch for FakeWatch {
+        fn touched(&self) -> Result<bool> {
+            Ok(self.0.get())
+        }
+    }
+
+    struct FakeOffer(bool);
+
+    impl Offer for FakeOffer {
+        fn was_fetched(&self, _: Duration) -> Result<bool> {
+            Ok(self.0)
+        }
     }
 
     fn window(id: &str, class: &str) -> Window {
@@ -687,6 +884,12 @@ mod tests {
                 asked: RefCell::default(),
                 sent: RefCell::default(),
                 notes: RefCell::default(),
+                touched: Rc::default(),
+                elsewhere: false,
+                selection_id: RefCell::default(),
+                ignores_paste: false,
+                clipboard_hangs: false,
+                at_last_moment: Cell::new(|_| {}),
                 meanwhile: |_| {},
                 dir: tempfile::tempdir().unwrap(),
             }
@@ -720,7 +923,34 @@ mod tests {
             *self.window.borrow_mut() = Some(window.clone());
             Ok(())
         }
+        fn selection_belongs_to(&self, _: &Window) -> Result<bool> {
+            Ok(!self.elsewhere)
+        }
+        fn selection_id(&self) -> Result<Option<String>> {
+            Ok(self.selection_id.borrow().clone())
+        }
+        fn watch_input(&self, _: &[Hotkey]) -> Result<Box<dyn InputWatch>> {
+            Ok(Box::new(FakeWatch(self.touched.clone())))
+        }
+        fn offer_text(&self, text: &str, _: Option<&Window>) -> Result<Box<dyn Offer>> {
+            self.set_clipboard_text(text)?;
+            Ok(Box::new(FakeOffer(!self.ignores_paste)))
+        }
+        fn wait_for_keys(&self) -> Result<()> {
+            if self.paste_fails {
+                bail!("the hotkey is still held down");
+            }
+            self.at_last_moment.replace(|_| {})(self);
+            Ok(())
+        }
+        fn deselect(&self) -> Result<()> {
+            self.selection.borrow_mut().clear();
+            Ok(())
+        }
         fn clipboard(&self) -> Result<Clipboard> {
+            if self.clipboard_hangs {
+                bail!("no answer");
+            }
             Ok(self.clipboard.borrow().clone())
         }
         fn clipboard_text(&self) -> Result<Option<String>> {
@@ -738,9 +968,6 @@ mod tests {
             self.set_clipboard(&text_item(text))
         }
         fn paste(&self, keys: PasteKeys) -> Result<()> {
-            if self.paste_fails {
-                bail!("the hotkey is still held down");
-            }
             self.pasted.borrow_mut().push((keys, self.copied()));
             self.selection.borrow_mut().clear();
             Ok(())
@@ -843,6 +1070,76 @@ mod tests {
         assert_eq!(fake.copied(), "the");
     }
 
+    /// Firefox and Chrome report the old selection after all of these
+    #[test]
+    fn does_not_paste_after_typing_or_clicking() {
+        let mut fake = Fake::new("teh", "the");
+        fake.meanwhile = |fake| fake.touched.set(true);
+        run_fix(&fake);
+        assert!(fake.pasted().is_empty());
+        assert_eq!(fake.copied(), "the");
+    }
+
+    #[test]
+    fn checks_again_right_before_pasting() {
+        let changes: [fn(&Fake); 3] = [
+            |fake| fake.touched.set(true),
+            |fake| *fake.window.borrow_mut() = Some(window("2", "chat")),
+            |fake| *fake.selection.borrow_mut() = "other".into(),
+        ];
+        for change in changes {
+            let fake = Fake::new("teh", "the");
+            fake.at_last_moment.set(change);
+            run_fix(&fake);
+            assert!(fake.pasted().is_empty());
+            assert_eq!(fake.copied(), "the");
+            undo_last(&fake, &fake, &config()).unwrap();
+            assert_eq!(fake.last_note(), "Nothing to undo.");
+        }
+    }
+
+    #[test]
+    fn never_sends_text_selected_in_another_app() {
+        let mut fake = Fake::new("private", "x");
+        fake.elsewhere = true;
+        run_fix(&fake);
+        assert!(fake.sent.borrow().is_empty());
+        assert_eq!(fake.last_note(), "No text selected in this window.");
+    }
+
+    #[test]
+    fn a_leftover_selection_is_not_replaced_twice() {
+        let fake = Fake::new("teh", "the");
+        *fake.selection_id.borrow_mut() = Some("5 100".into());
+        run_fix(&fake);
+        *fake.selection.borrow_mut() = "teh".into();
+        run_fix(&fake);
+        assert_eq!(fake.pasted(), ["the"]);
+        *fake.selection_id.borrow_mut() = Some("5 200".into());
+        run_fix(&fake);
+        assert_eq!(fake.pasted(), ["the", "the"]);
+    }
+
+    #[test]
+    fn says_so_when_the_app_does_not_take_the_text() {
+        let mut fake = Fake::new("teh", "the");
+        fake.ignores_paste = true;
+        run_fix(&fake);
+        assert!(fake.last_note().contains("didn't take the text"));
+        assert_eq!(fake.copied(), "the", "not lost");
+    }
+
+    #[test]
+    fn shows_the_result_if_the_clipboard_cannot_be_saved() {
+        let mut fake = Fake::new("teh", "the");
+        fake.clipboard_hangs = true;
+        fake.answers.borrow_mut().push_back(Response::Cancelled);
+        run_fix(&fake);
+        assert!(fake.pasted().is_empty());
+        assert_eq!(fake.copied(), "precious");
+        assert!(matches!(&fake.asked.borrow()[0], Request::Show { text, .. } if text == "the"));
+    }
+
     #[test]
     fn leaves_the_result_on_the_clipboard_when_pasting_fails() {
         let mut fake = Fake::new("teh", "the");
@@ -943,11 +1240,34 @@ mod tests {
         let mut fake = Fake::new("teh 👩‍💻 నమస్తే", "the 👩‍💻 నమస్తే");
         fake.behind_cursor = "Hi, the 👩‍💻 నమస్తే".into();
         run_fix(&fake);
-        undo_last(&fake, &fake).unwrap();
+        undo_last(&fake, &fake, &config()).unwrap();
         assert_eq!(fake.pasted(), ["the 👩‍💻 నమస్తే", "teh 👩‍💻 నమస్తే"]);
         assert_eq!(fake.copied(), "precious");
-        undo_last(&fake, &fake).unwrap();
+        undo_last(&fake, &fake, &config()).unwrap();
         assert_eq!(fake.last_note(), "Nothing to undo.");
+    }
+
+    #[test]
+    fn undo_selects_long_text_in_batches() {
+        let after = "abc defg\n".repeat(100);
+        let mut fake = Fake::new("short", &after);
+        fake.behind_cursor = format!("Hi {}", after.trim());
+        run_fix(&fake);
+        undo_last(&fake, &fake, &config()).unwrap();
+        assert_eq!(fake.pasted(), [after.trim(), "short"]);
+    }
+
+    #[test]
+    fn undo_in_another_window_changes_nothing() {
+        let mut fake = Fake::new("teh", "the");
+        fake.behind_cursor = "the".into();
+        run_fix(&fake);
+        *fake.window.borrow_mut() = Some(window("2", "chat"));
+        undo_last(&fake, &fake, &config()).unwrap();
+        assert_eq!(fake.copied(), "precious");
+        *fake.window.borrow_mut() = Some(window("1", "editor"));
+        undo_last(&fake, &fake, &config()).unwrap();
+        assert_eq!(fake.pasted(), ["the", "teh"]);
     }
 
     #[test]
@@ -955,9 +1275,10 @@ mod tests {
         let mut fake = Fake::new("teh", "the");
         fake.behind_cursor = "she".into();
         run_fix(&fake);
-        undo_last(&fake, &fake).unwrap();
+        undo_last(&fake, &fake, &config()).unwrap();
         assert_eq!(fake.pasted(), ["the"]);
         assert_eq!(fake.copied(), "teh");
+        assert_eq!(*fake.selection.borrow(), "", "nothing left selected");
     }
 
     #[test]

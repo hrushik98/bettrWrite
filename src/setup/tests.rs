@@ -46,6 +46,7 @@ fn context() -> (TempDir, Context) {
         runtime_dir: Some(dir.path().join("run")),
         program: "/opt/my apps/bettrwrite".into(),
         env: no_env,
+        check_hotkeys: |_| Ok(Vec::new()),
     };
     (dir, context)
 }
