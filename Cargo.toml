@@ -32,3 +32,33 @@ debug = "line-tables-only"
 [profile.release]
 lto = "thin"
 strip = true
+
+[package.metadata.deb]
+maintainer = "hrushik98 <https://github.com/hrushik98/bettrWrite/issues>"
+section = "utils"
+# $auto finds only linked libraries. The rest are opened at run time by the window toolkit.
+depends = [
+    "$auto",
+    "libegl1",
+    "libgl1",
+    "libwayland-client0",
+    "libwayland-egl1",
+    "libx11-6",
+    "libx11-xcb1",
+    "libxcursor1",
+    "libxi6",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+]
+# For Wayland. GNOME and KDE need ydotool instead of wtype.
+recommends = ["wl-clipboard", "wtype"]
+suggests = ["ydotool"]
+extended-description = """\
+Select text in any app, press a hotkey, and an AI provider's answer replaces it.
+Works on X11 and Wayland.
+
+Each user starts it for themselves with: bettrwrite setup"""
+assets = [
+    ["target/release/bettrwrite", "usr/bin/", "755"],
+    ["README.md", "usr/share/doc/bettrwrite/", "644"],
+]
