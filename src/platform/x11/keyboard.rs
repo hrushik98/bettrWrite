@@ -22,6 +22,7 @@ const SUPER_KEYS: [Keysym; 2] = [0xffeb, 0xffec];
 const NUM_LOCK: Keysym = 0xff7f;
 const SCROLL_LOCK: Keysym = 0xff14;
 const LEFT: Keysym = 0xff51;
+const RIGHT: Keysym = 0xff53;
 
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -113,6 +114,22 @@ impl Keyboard {
         self.mask_of(&SUPER_KEYS).unwrap_or(ModMask::M4)
     }
 
+    /// Whether the key only changes what other keys do. The same keysyms as `IsModifierKey` in
+    /// Xutil.h: Shift to Hyper, the ISO level and layout keys, Mode_switch and Num_Lock.
+    pub(super) fn is_modifier(&self, key: Keycode) -> bool {
+        matches!(
+            self.keysyms(key).first(),
+            Some(0xffe1..=0xffee | 0xfe01..=0xfe13 | 0xff7e | &NUM_LOCK)
+        )
+    }
+
+    /// The modifiers active while these keys are held.
+    pub(super) fn mask_of_held(&self, held: impl Fn(Keycode) -> bool) -> ModMask {
+        let rows = self.modifiers.iter().enumerate();
+        rows.filter(|(_, keys)| keys.iter().any(|&key| held(key)))
+            .fold(ModMask::from(0u16), |mask, (index, _)| mask | 1u16 << index)
+    }
+
     /// Caps Lock, Num Lock and Scroll Lock, as far as they are modifiers.
     pub(super) fn locks(&self) -> Vec<ModMask> {
         let mut locks = vec![ModMask::LOCK];
@@ -147,6 +164,10 @@ pub(super) fn select_back(conn: &RustConnection, root: Window, count: usize) -> 
         .context("couldn't select the new text")
 }
 
+pub(super) fn deselect(conn: &RustConnection, root: Window) -> Result<()> {
+    press(conn, root, &[], (RIGHT, RIGHT), 1).context("couldn't deselect")
+}
+
 /// Press a key `count` times while holding `modifiers`.
 fn press(
     conn: &RustConnection,
@@ -159,7 +180,6 @@ fn press(
         .context("the X server lacks the XTEST extension")?
         .reply()?;
     let keyboard = Keyboard::load(conn)?;
-    wait_for_release(conn, root, &keyboard)?;
 
     let modifier_keys = modifiers
         .iter()
@@ -208,7 +228,8 @@ fn press(
 
 /// Held modifiers would turn our key press into a different shortcut. Other keys matter too:
 /// while the hotkey's own key is down, all key presses still go to whoever grabbed the hotkey.
-fn wait_for_release(conn: &RustConnection, root: Window, keyboard: &Keyboard) -> Result<()> {
+pub(super) fn wait_for_release(conn: &RustConnection, root: Window) -> Result<()> {
+    let keyboard = Keyboard::load(conn)?;
     // Also look at the state, which includes modifiers latched by sticky keys
     let modifiers = u16::from(ModMask::SHIFT | ModMask::CONTROL)
         | u16::from(keyboard.alt() | keyboard.super_());

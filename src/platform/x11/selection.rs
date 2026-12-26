@@ -14,6 +14,7 @@ use crate::platform::{Clipboard, ClipboardItem};
 /// How long the owner may take for one answer, or for one chunk of a large one.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 const TEXT_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMESTAMP_TIMEOUT: Duration = Duration::from_secs(1);
 
 // Limits for saving the whole clipboard. Many apps offer one image in a dozen formats and
 // convert it on demand, which takes seconds for a large screenshot and blocks the app
@@ -46,7 +47,7 @@ pub(super) struct Answer {
 impl X11 {
     /// `None` if nothing is selected, or no text.
     pub(super) fn read_text(&self, selection: Atom) -> Result<Option<String>> {
-        if !self.has_owner(selection)? {
+        if self.selection_owner(selection)? == NONE {
             return Ok(None);
         }
         let deadline = Instant::now() + TEXT_TIMEOUT;
@@ -62,7 +63,7 @@ impl X11 {
 
     pub(super) fn read_clipboard(&self) -> Result<Clipboard> {
         let selection = self.atoms.CLIPBOARD;
-        if !self.has_owner(selection)? {
+        if self.selection_owner(selection)? == NONE {
             return Ok(Vec::new());
         }
         let start = Instant::now();
@@ -154,9 +155,26 @@ impl X11 {
         Ok(targets)
     }
 
-    fn has_owner(&self, selection: Atom) -> Result<bool> {
-        let owner = self.conn.get_selection_owner(selection)?.reply()?.owner;
-        Ok(owner != NONE)
+    /// When the owner took the selection, together with who that is. `None` if it doesn't say.
+    pub(super) fn selection_time(&self, selection: Atom) -> Result<Option<String>> {
+        let owner = self.selection_owner(selection)?;
+        if owner == NONE {
+            return Ok(None);
+        }
+        let deadline = Instant::now() + TIMESTAMP_TIMEOUT;
+        let answer = self.convert(selection, self.atoms.TIMESTAMP, deadline, 4);
+        // Some programs, like xclip, answer everything with their text
+        Ok(match answer {
+            Ok(Some(answer)) if answer.format == 32 && answer.data != [0; 4] => answer
+                .data
+                .first_chunk()
+                .map(|&bytes| format!("{owner} at {}", u32::from_ne_bytes(bytes))),
+            _ => None,
+        })
+    }
+
+    pub(super) fn selection_owner(&self, selection: Atom) -> Result<Window> {
+        Ok(self.conn.get_selection_owner(selection)?.reply()?.owner)
     }
 
     /// Ask the owner of `selection` for one format. `None` if it can't provide that.
