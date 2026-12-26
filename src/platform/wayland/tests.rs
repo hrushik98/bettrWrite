@@ -18,6 +18,8 @@ fn picks_the_most_useful_format() {
     assert_eq!(pick(&["text/html", TEXT, "STRING"]), Some(TEXT));
     assert_eq!(pick(&["text/html", "image/bmp"]), Some("image/bmp"));
     assert_eq!(pick(&["image/bmp", "image/png"]), Some("image/png"));
+    // Cells copied from a spreadsheet
+    assert_eq!(pick(&["image/png", "text/html", TEXT]), Some(TEXT));
     assert_eq!(
         pick(&[TEXT, "text/uri-list", "x-special/gnome-copied-files"]),
         Some("x-special/gnome-copied-files")

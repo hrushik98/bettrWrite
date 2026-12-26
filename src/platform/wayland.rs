@@ -176,20 +176,21 @@ impl Platform for Wayland {
     }
 }
 
-/// wl-copy offers a single format, so a restored clipboard keeps only one: copied files, then an
-/// image, then plain text. Plain text beats HTML because wl-copy offers any text format as plain
+/// wl-copy offers a single format, so a restored clipboard keeps only one: copied files, then
+/// plain text, then an image. Spreadsheets offer cells as both text and image, while a copied
+/// image comes without text. Plain text beats HTML because wl-copy offers any text format as plain
 /// text too, so after restoring HTML, most apps would paste the markup.
 fn most_useful<'a>(formats: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
     const PREFERRED: [&str; 8] = [
         // Unlike the plain list of files below, this one tells cut from copied
         "x-special/gnome-copied-files",
         "text/uri-list",
-        "image/png",
-        "image/",
         TEXT,
         "UTF8_STRING",
         "text/plain",
         "STRING",
+        "image/png",
+        "image/",
     ];
     PREFERRED
         .iter()
