@@ -207,11 +207,13 @@ dependencies = [
  "clap",
  "eframe",
  "notify-rust",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "similar",
  "tempfile",
  "toml",
+ "toml_edit",
  "unicode-segmentation",
  "ureq",
  "x11rb 0.14.0",
@@ -2872,6 +2874,7 @@ dependencies = [
  "indexmap",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
