@@ -74,6 +74,11 @@ pub fn listen(
     x11::listen(hotkeys, on_unavailable, on_press)
 }
 
+/// The hotkeys that can't be used, with the reason. Only right while no daemon is running.
+pub fn check_hotkeys(hotkeys: &[Hotkey]) -> Result<Vec<(String, String)>> {
+    x11::check_hotkeys(hotkeys)
+}
+
 pub fn serve_clipboard() -> Result<()> {
     x11::serve_clipboard()
 }

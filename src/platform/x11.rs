@@ -241,6 +241,10 @@ pub fn listen(
     hotkeys::listen(None, &hotkeys, on_unavailable, on_press)
 }
 
+pub fn check_hotkeys(hotkeys: &[Hotkey]) -> Result<Vec<(String, String)>> {
+    hotkeys::check(None, hotkeys)
+}
+
 /// Child process: reads a JSON `Clipboard` on stdin, owns the CLIPBOARD selection, prints
 /// `ready`, and serves it until another program copies something.
 pub fn serve_clipboard() -> Result<()> {

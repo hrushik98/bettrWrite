@@ -365,6 +365,9 @@ fn network_failure(name: &str, provider: &Provider, error: ureq::Error) -> Failu
         )),
         Error::InvalidProxyUrl => fatal("The proxy address in your environment is invalid".into()),
         Error::BodyExceedsLimit(_) => fatal(format!("The answer from {name} is too long")),
+        Error::Io(e) if e.to_string().contains("lookup address") => unavailable(format!(
+            "Can't find the server of {name}. Check your internet connection."
+        )),
         Error::Io(e) => unavailable(format!("Can't reach {name}: {e}{hint}")),
         e => unavailable(format!("Can't reach {name}: {e}")),
     }

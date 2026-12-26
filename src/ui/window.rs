@@ -207,8 +207,13 @@ impl Desktop {
         };
         let id = u64::from(window.id()) as u32;
         let pointer = connection.query_pointer(id)?.reply()?;
-        let size = window.inner_size();
         for monitor in window.available_monitors() {
+            // Leave room for the title bar and panels, or the buttons end up off the screen
+            let mut size = window.inner_size();
+            let margin = (100.0 * window.scale_factor()) as u32;
+            size.height = size
+                .height
+                .min(monitor.size().height.saturating_sub(margin));
             let mut position = monitor.position();
             let Some((x, y)) = centered(
                 (pointer.root_x.into(), pointer.root_y.into()),
@@ -219,6 +224,9 @@ impl Desktop {
                 continue;
             };
             (position.x, position.y) = (x, y);
+            if size != window.inner_size() {
+                let _ = window.request_inner_size(size);
+            }
             window.set_outer_position(position);
             // Without this hint, window managers choose a position themselves.
             let mut hints = WmSizeHints::get_normal_hints(connection, id)?

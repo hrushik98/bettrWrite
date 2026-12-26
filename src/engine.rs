@@ -32,13 +32,13 @@ trait Host {
     fn state_dir(&self) -> &Path;
 }
 
-struct Desktop {
+struct Desktop<'a> {
     config: Config,
     state_dir: PathBuf,
-    notification: Cell<Option<u32>>,
+    notification: &'a Cell<Option<u32>>,
 }
 
-impl Host for Desktop {
+impl Host for Desktop<'_> {
     fn complete(&self, provider: &str, mode: Mode, system: &str, text: &str) -> Result<Reply> {
         provider::complete(&self.config, provider, mode, system, text)
     }
@@ -111,6 +111,8 @@ pub fn undo() -> Result<()> {
 
 /// Set up one hotkey press, and report any error as a notification.
 fn with_desktop(work: impl FnOnce(&dyn Platform, &Desktop) -> Result<()>) -> Result<()> {
+    // Shared, so an error replaces "Working on it..."
+    let notification = Cell::new(None);
     let result = (|| {
         let state_dir = state_dir()?;
         // Held until the end, so a second press can't paste over the first
@@ -121,14 +123,14 @@ fn with_desktop(work: impl FnOnce(&dyn Platform, &Desktop) -> Result<()>) -> Res
         let host = Desktop {
             config: config::load()?,
             state_dir,
-            notification: Cell::new(None),
+            notification: &notification,
         };
         let platform = platform::detect()?;
-        work(platform.as_ref(), &host).inspect_err(|error| host.notify(&format!("{error:#}")))?;
-        Ok(())
+        work(platform.as_ref(), &host)
     })();
     if let Err(error) = &result {
         log_error(error);
+        show_notification(&format!("{error:#}"), notification.get());
     }
     result
 }
@@ -155,8 +157,29 @@ fn log_error(error: &anyhow::Error) {
         .mode(0o600)
         .open(dir.join("error.log"))
     {
-        let _ = writeln!(file, "[{seconds}] {error:#}");
+        let _ = writeln!(file, "[{}] {error:#}", utc(seconds));
     }
+}
+
+/// `2026-12-26 11:30:05 UTC`
+fn utc(seconds: u64) -> String {
+    let (days, time) = (seconds / 86400, seconds % 86400);
+    // Howard Hinnant's algorithm: years start in March, so the leap day comes last
+    let shifted = days + 719_468;
+    let (era, day_of_era) = (shifted / 146_097, shifted % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = if shifted_month < 10 {
+        shifted_month + 3
+    } else {
+        shifted_month - 9
+    };
+    let year = era * 400 + year_of_era + u64::from(month <= 2);
+    let (hour, minute, second) = (time / 3600, time / 60 % 60, time % 60);
+    format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02} UTC")
 }
 
 /// A private directory for the lock and the undo text, cleared at logout.
@@ -588,7 +611,7 @@ fn run_daemon() -> Result<()> {
     )
 }
 
-fn hotkeys(config: &Config) -> Vec<Hotkey> {
+pub fn hotkeys(config: &Config) -> Vec<Hotkey> {
     let own = [
         ("menu", &config.hotkeys.menu),
         ("undo", &config.hotkeys.undo),
@@ -946,6 +969,13 @@ mod tests {
         assert!(try_lock(&path).unwrap().is_none());
         drop(first);
         assert!(try_lock(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn dates() {
+        assert_eq!(utc(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc(951_827_696), "2000-02-29 12:34:56 UTC");
+        assert_eq!(utc(1_798_761_599), "2026-12-31 23:59:59 UTC");
     }
 
     #[test]

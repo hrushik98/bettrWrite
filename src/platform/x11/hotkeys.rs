@@ -169,6 +169,28 @@ pub(super) fn listen(
     }
 }
 
+/// The hotkeys that can't be used, with the reason. Only right while no daemon is running.
+pub(super) fn check(display: Option<&str>, hotkeys: &[Hotkey]) -> Result<Vec<(String, String)>> {
+    let (conn, root) = connect(display)?;
+    let keyboard = Keyboard::load(&conn)?;
+    let mut unavailable = Vec::new();
+    let mut problems = vec![None; hotkeys.len()];
+    let grabs = grab_all(
+        &conn,
+        root,
+        &keyboard,
+        hotkeys,
+        &mut problems,
+        &mut |hotkey, reason| unavailable.push((hotkey.keys.clone(), reason.to_owned())),
+    )?;
+    for grab in &grabs {
+        ungrab(&conn, root, &keyboard, grab.key, grab.modifiers)?;
+    }
+    // Wait until the server has let go of them, since a daemon is about to grab them
+    conn.get_input_focus()?.reply()?;
+    Ok(unavailable)
+}
+
 /// Reports each problem once, not again whenever the keyboard mapping changes.
 fn grab_all(
     conn: &RustConnection,

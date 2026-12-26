@@ -172,10 +172,15 @@ pub fn parse(text: &str, path: &Path) -> Result<Config> {
                 before.iter().filter(|b| **b == b'\n').count() + 1
             )
         });
+        let mut message = without_values(e.message());
+        if message == "duplicate key"
+            && let Some(name) = e.span().and_then(|span| text.get(span))
+        {
+            message = format!("`{}` is already set further up", hide_key(name.trim()));
+        }
         anyhow::anyhow!(
-            "{}{line}: {}. Fix that line and try again.",
+            "{}{line}: {message}. Fix that line and try again.",
             path.display(),
-            without_values(e.message())
         )
     })
 }

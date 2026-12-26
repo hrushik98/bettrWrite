@@ -110,8 +110,8 @@ impl Menu {
 
     fn handle_event(&mut self, event: &Event) -> (bool, Option<Response>) {
         if let Some(digit) = digit(event) {
-            let row = self.rows.get(digit - 1).filter(|_| self.query.is_empty());
-            return (row.is_some(), row.map(|&row| self.response(row)));
+            let row = self.rows.get(digit - 1);
+            return (true, row.map(|&row| self.response(row)));
         }
         let mut response = None;
         match window::pressed(event) {
@@ -257,15 +257,13 @@ impl Menu {
             Row::Custom => theme::keys(&mut line, "ctrl+enter"),
         }
         line.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            if self.query.is_empty() {
-                let number = if index < 9 { index + 1 } else { 0 };
-                let color = if number == 0 {
-                    Color32::TRANSPARENT
-                } else {
-                    theme::MUTED
-                };
-                ui.label(theme::muted(number.to_string()).color(color));
-            }
+            let number = if index < 9 { index + 1 } else { 0 };
+            let color = if number == 0 {
+                Color32::TRANSPARENT
+            } else {
+                theme::MUTED
+            };
+            ui.label(theme::muted(number.to_string()).color(color));
             match row {
                 Row::Action(item) => {
                     let name = RichText::new(&self.items[item].name).color(theme::TEXT);
@@ -290,6 +288,9 @@ impl Menu {
             ui.label(theme::muted("choose"));
             theme::keys(ui, "↓");
             theme::keys(ui, "↑");
+            ui.add_space(6.0);
+            ui.label(theme::muted("pick"));
+            theme::keys(ui, "alt+1–9");
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let Some(row) = self.rows.get(self.selected) else {
                     return;
@@ -311,11 +312,11 @@ fn is_for_menu(event: &Event) -> bool {
     digit(event).is_some() || matches!(key, Some(ArrowDown | ArrowUp | Enter | Escape | Tab))
 }
 
+/// Alt+1 to Alt+9. A digit alone can be the start of an instruction, like "3 bullet points".
 fn digit(event: &Event) -> Option<usize> {
-    match event {
-        Event::Text(text) => text.parse().ok().filter(|digit| (1..=9).contains(digit)),
-        _ => None,
-    }
+    let (key, modifiers) = window::pressed(event)?;
+    let digit = key.name().parse().ok()?;
+    (modifiers.alt && (1..=9).contains(&digit)).then_some(digit)
 }
 
 /// The start of the text on one line.
@@ -420,17 +421,17 @@ mod tests {
     }
 
     #[test]
-    fn digits_pick_only_while_the_field_is_empty() {
+    fn digits_pick_only_with_alt() {
         let mut menu = menu(&["a", "b"]);
-        let text = |text: &str| vec![Event::Text(text.into())];
-        assert_eq!(menu.handle(&mut text("2")), action("b"));
-        for other in ["0", "3", "12", "x", "౨"] {
-            let mut events = text(other);
-            assert_eq!(menu.handle(&mut events), None);
-            assert_eq!(events, text(other), "typed into the field");
-        }
-        typed(&mut menu, "top");
-        assert_eq!(menu.handle(&mut text("1")), None);
+        assert_eq!(
+            press_with(&mut menu, Key::Num2, Modifiers::ALT),
+            action("b")
+        );
+        assert_eq!(press_with(&mut menu, Key::Num3, Modifiers::ALT), None);
+        assert_eq!(press(&mut menu, Key::Num2), None);
+        let mut events = vec![Event::Text("2".into())];
+        assert_eq!(menu.handle(&mut events), None);
+        assert_eq!(events, [Event::Text("2".into())], "typed into the field");
     }
 
     #[test]
