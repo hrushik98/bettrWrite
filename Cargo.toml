@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.92"
 description = "Fix, shorten, translate or explain selected text in any Linux app with a hotkey"
 repository = "https://github.com/hrushik98/bettrWrite"
+license = "MIT"
 readme = "README.md"
 
 [dependencies]
@@ -36,6 +37,8 @@ lto = "thin"
 strip = true
 
 [package.metadata.deb]
+copyright = "2025-2026 Hrushik"
+license-file = ["LICENSE", "0"]
 maintainer = "hrushik98 <https://github.com/hrushik98/bettrWrite/issues>"
 section = "utils"
 # $auto finds only linked libraries. The rest are opened at run time by the window toolkit.

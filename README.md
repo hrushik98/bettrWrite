@@ -172,3 +172,7 @@ cargo test
 ```
 
 The desktop tests run on private virtual displays and need `xvfb xfwm4 zenity xclip xdotool dbus-daemon`, plus `sway wl-clipboard wtype` for Wayland. Missing tools mean skipped tests.
+
+## License
+
+[MIT](LICENSE)
