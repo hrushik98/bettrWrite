@@ -1,0 +1,31 @@
+[package]
+name = "bettrwrite"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Fix, shorten, translate or explain selected text in any Linux app with a hotkey"
+repository = "https://github.com/hrushik98/bettrWrite"
+readme = "README.md"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4.6", features = ["derive"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+notify-rust = "4.19"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+similar = { version = "3.3", features = ["unicode"] }
+toml = "1"
+unicode-segmentation = "1"
+ureq = { version = "3.6", features = ["json"] }
+x11rb = { version = "0.14", features = ["xtest"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.release]
+lto = "thin"
+strip = true
