@@ -25,7 +25,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            dbus-daemon x11-xkb-utils xclip xdotool xfwm4 xvfb zenity \
+            dbus-daemon gir1.2-gtk-3.0 python3-gi x11-xkb-utils xclip xdotool xfwm4 xvfb zenity \
             sway wl-clipboard wtype
       - name: Install Rust
         run: |

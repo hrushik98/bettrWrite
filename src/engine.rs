@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::thread::sleep;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,8 @@ const MAX_UNDO_CHARS: usize = 2000;
 const UNDO_WINDOW: Duration = Duration::from_secs(10 * 60);
 /// How many characters undo selects before it checks that they are the right ones
 const UNDO_BATCH: usize = 50;
+/// Some apps get very slow at selecting long lines
+const UNDO_TIMEOUT: Duration = Duration::from_secs(12);
 /// How long a busy app may take to fetch the pasted text
 const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -698,8 +700,12 @@ fn select_text(platform: &dyn Platform, host: &dyn Host, text: &str) -> Result<b
         // The user selected it, and Shift+Left would shrink that. Go to its end instead.
         platform.deselect()?;
     }
+    let start = Instant::now();
     let mut missing = text;
     while !missing.is_empty() {
+        if start.elapsed() > UNDO_TIMEOUT {
+            return Ok(false);
+        }
         let steps = missing.graphemes(true).rev().take(UNDO_BATCH);
         let length: usize = steps.clone().map(str::len).sum();
         let expected = &text[missing.len() - length..];

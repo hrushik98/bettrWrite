@@ -1300,6 +1300,7 @@ fn notices_input_that_can_change_the_selection() {
     }
     assert!(!touched(&x11, key("shift")));
     assert!(!touched(&x11, key("Num_Lock")));
+    assert!(!touched(&x11, key("XF86AudioRaiseVolume")));
     // Our own hotkey, now with Num Lock on. It reaches the listener, not the app.
     listener.pressed();
     assert!(!touched(&x11, key("ctrl+alt+e")));

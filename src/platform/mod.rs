@@ -70,8 +70,9 @@ pub trait Platform {
 pub trait InputWatch {
     /// Whether a key or mouse button was pressed since the watch began, up to this moment.
     ///
-    /// Doesn't count: releases, scrolling, modifiers alone, auto-repeat of keys already held when
-    /// the watch began, presses of our own hotkeys, and input into bettrWrite's own windows.
+    /// Doesn't count: releases, scrolling, modifiers alone, volume and media keys, auto-repeat of
+    /// keys already held when the watch began, presses of our own hotkeys, input into
+    /// bettrWrite's own windows, and keys pressed through the `Platform` that made this watch.
     fn touched(&self) -> Result<bool>;
 }
 

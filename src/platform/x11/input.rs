@@ -16,7 +16,6 @@ use x11rb::protocol::xproto::{
     ChangeWindowAttributesAux, ClientMessageEvent, ConnectionExt as _, EventMask, Keycode, Mapping,
     ModMask, Window,
 };
-
 use x11rb::rust_connection::RustConnection;
 
 use super::keyboard::Keyboard;
@@ -215,7 +214,7 @@ impl State {
         }
         self.held[usize::from(key / 8)] |= 1 << (key % 8);
         let ours = self.pressing && self.xtest_devices.contains(&event.sourceid);
-        if self.touched || ours || self.keyboard.is_modifier(key) {
+        if self.touched || ours || self.keyboard.is_modifier(key) || self.keyboard.is_media(key) {
             return;
         }
         let locks = self.keyboard.locks().into_iter();

@@ -123,6 +123,22 @@ impl Keyboard {
         )
     }
 
+    /// Whether the desktop handles the key and apps don't change text because of it: screen
+    /// brightness, volume and playback.
+    pub(super) fn is_media(&self, key: Keycode) -> bool {
+        matches!(
+            self.keysyms(key).first(),
+            Some(
+                0x1008_ff02..=0x1008_ff06
+                | 0x1008_ff11..=0x1008_ff17
+                | 0x1008_ff31
+                | 0x1008_ff3e
+                | 0x1008_ff97
+                | 0x1008_ffb2,
+            )
+        )
+    }
+
     /// The modifiers active while these keys are held.
     pub(super) fn mask_of_held(&self, held: impl Fn(Keycode) -> bool) -> ModMask {
         let rows = self.modifiers.iter().enumerate();
