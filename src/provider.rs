@@ -5,7 +5,7 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
-use crate::config::{Config, Mode, Provider, ProviderKind};
+use crate::config::{self, Config, Mode, Provider, ProviderKind};
 
 pub struct Reply {
     pub text: String,
@@ -13,17 +13,19 @@ pub struct Reply {
     pub provider: String,
 }
 
-/// Send `system` and `user` to `provider` (a key in `config.providers`), then to
+/// Send `system` and `user` to `own`, the provider that an action names (a key in
+/// `config.providers`), and only there: someone who picks a local model for private text must not
+/// see it go elsewhere. With `None`, use `config.general.provider`, then
 /// `config.general.fallback` in order, but only when a provider is unavailable
 /// (network error, timeout, HTTP 429 or 5xx). A bad key or bad request is returned as is.
 pub fn complete(
     config: &Config,
-    provider: &str,
+    own: Option<&str>,
     mode: Mode,
     system: &str,
     user: &str,
 ) -> Result<Reply> {
-    complete_with(config, provider, mode, system, user, &|name| {
+    complete_with(config, own, mode, system, user, &|name| {
         std::env::var(name).ok()
     })
 }
@@ -32,7 +34,7 @@ type Env<'a> = &'a dyn Fn(&str) -> Option<String>;
 
 fn complete_with(
     config: &Config,
-    first: &str,
+    own: Option<&str>,
     mode: Mode,
     system: &str,
     user: &str,
@@ -40,8 +42,14 @@ fn complete_with(
 ) -> Result<Reply> {
     let mut failures: Vec<String> = Vec::new();
     let mut tried: Vec<&str> = Vec::new();
-    let fallback = config.general.fallback.iter().map(String::as_str);
-    for name in std::iter::once(first).chain(fallback) {
+    let (first, fallback) = match own {
+        Some(own) => (own, &[][..]),
+        None => (
+            config.general.provider.as_str(),
+            &config.general.fallback[..],
+        ),
+    };
+    for name in std::iter::once(first).chain(fallback.iter().map(String::as_str)) {
         if tried.contains(&name) {
             continue;
         }
@@ -89,6 +97,21 @@ fn unavailable(message: String) -> Failure {
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn agent(base_url: &str, timeout: Duration) -> ureq::Agent {
+    let mut config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .timeout_connect(Some(CONNECT_TIMEOUT.min(timeout)))
+        // A redirect could send the key and the text to another host
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false);
+    if config::is_loopback(base_url) {
+        // A proxy from the environment would get to see the text, and can't reach this computer
+        config = config.proxy(None);
+    }
+    config.build().into()
+}
+
 fn request(
     name: &str,
     provider: &Provider,
@@ -111,16 +134,9 @@ fn request(
     };
 
     let timeout = Duration::from_secs(provider.timeout_secs);
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .timeout_connect(Some(CONNECT_TIMEOUT.min(timeout)))
-        // A redirect could send the key and the text to another host
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .http_status_as_error(false)
-        .build()
-        .into();
-    let mut request = agent.post(&url).header("Content-Type", "application/json");
+    let mut request = agent(base, timeout)
+        .post(&url)
+        .header("Content-Type", "application/json");
     if let Some(key) = &key {
         request = request.header("Authorization", format!("Bearer {key}"));
     }
@@ -139,7 +155,7 @@ fn request(
 
     let detail = json.as_ref().and_then(error_message).map(|message| {
         let message = match &key {
-            Some(key) => message.replace(key.as_str(), "[key]"),
+            Some(key) => printable(message).replace(key.as_str(), "[key]"),
             None => message.to_owned(),
         };
         shorten(&message)
@@ -189,6 +205,11 @@ fn api_key(name: &str, provider: &Provider, env: Env) -> Result<Option<String>, 
         (Some(key), _) if !is_valid_key(key) => Err(format!(
             "The API key for {name} contains spaces or special characters. \
              Run `bettrwrite setup` to enter it again."
+        )),
+        // `validate` only sees keys in the file, not those from the environment
+        (Some(_), _) if !config::may_send_key(&provider.base_url) => Err(format!(
+            "The address of {name} starts with http://, so your API key would be sent unencrypted. \
+             Use https:// for `base_url` in config.toml."
         )),
         // Without `api_key_env` it's a server that needs no key
         (None, Some(variable)) => Err(format!(
@@ -304,16 +325,15 @@ fn ollama_text<'a>(name: &str, json: &'a Value) -> Result<&'a str, Failure> {
 
 /// Names of the installed models, or `None` if Ollama isn't running.
 pub fn ollama_models(base_url: &str) -> Option<Vec<String>> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(3)))
-        .build()
-        .into();
     let url = format!("{}/api/tags", base_url.trim_end_matches('/'));
-    let json: Value = agent.get(&url).call().ok()?.body_mut().read_json().ok()?;
+    let request = agent(base_url, Duration::from_secs(3)).get(&url);
+    let json: Value = request.call().ok()?.body_mut().read_json().ok()?;
     let names = json["models"].as_array()?.iter();
     Some(
         names
             .filter_map(|model| Some(model["name"].as_str()?.to_owned()))
+            // The names are shown in the terminal, and no real one has such characters
+            .filter(|name| *name == printable(name))
             .collect(),
     )
 }
@@ -341,8 +361,16 @@ fn error_message(json: &Value) -> Option<&str> {
     Some(message.unwrap_or("no details"))
 }
 
+/// Text from a server, without the control characters that could retitle or rewrite a terminal, and
+/// without the marks that make text display in another order than it has.
+pub fn printable(text: &str) -> String {
+    let is_mark = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    text.replace(|c: char| c.is_control() || is_mark(c), " ")
+}
+
 fn shorten(message: &str) -> String {
     const MAX: usize = 300;
+    let message = printable(message);
     let message = message.trim();
     match message.char_indices().nth(MAX) {
         Some((end, _)) => format!("{}…", &message[..end]),
@@ -373,8 +401,11 @@ fn network_failure(name: &str, provider: &Provider, error: ureq::Error) -> Failu
         Error::Io(e) if e.to_string().contains("lookup address") => unavailable(format!(
             "Can't find the server of {name}. Check your internet connection."
         )),
-        Error::Io(e) => unavailable(format!("Can't reach {name}: {e}{hint}")),
-        e => unavailable(format!("Can't reach {name}: {e}")),
+        Error::Io(e) => unavailable(format!(
+            "Can't reach {name}: {}{hint}",
+            shorten(&e.to_string())
+        )),
+        e => unavailable(format!("Can't reach {name}: {}", shorten(&e.to_string()))),
     }
 }
 

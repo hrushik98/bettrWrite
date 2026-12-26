@@ -71,7 +71,7 @@ fn errors_say_what_to_fix() {
         (
             "preview = false",
             "previw = false",
-            "line 13: unknown field `previw`",
+            "line 14: unknown field `previw`",
         ),
         (
             "mode = \"careful\"",
@@ -200,4 +200,62 @@ fn writes_are_private_and_follow_symlinks() {
     assert_eq!(mode_of(&folder), 0o700);
     let error = write_atomic(&folder.join("no/file"), b"x", 0o600).unwrap_err();
     assert!(error.to_string().contains("Can't write"));
+}
+
+#[test]
+fn keys_need_https_except_on_this_computer() {
+    let path = Path::new(FILE);
+    let mut config = defaults();
+    let mut check = |url: &str, key: Option<&str>| {
+        let provider = config.providers.get_mut("openai").unwrap();
+        provider.base_url = url.into();
+        provider.api_key = key.map(Into::into);
+        validate(&config, path).map_err(|error| error.to_string())
+    };
+    for url in [
+        "https://ai.example.test/v1",
+        "http://localhost:8080",
+        "http://LOCALHOST",
+        "http://127.0.0.1:1234/v1",
+        "http://127.8.8.8",
+        "http://[::1]:80",
+        "http://[::ffff:127.0.0.1]",
+    ] {
+        assert_eq!(check(url, Some("sk-secret")), Ok(()), "{url}");
+    }
+    for url in [
+        "http://ai.example.test",
+        "http://192.168.1.5",
+        "http://10.0.0.1",
+        "http://localhost.example.test",
+        "http://127.0.0.1.example.test",
+        "http://localhost@example.test",
+        "http://127.0.0.1:80@example.test",
+        "http://0.0.0.0",
+    ] {
+        let error = check(url, Some("sk-secret")).unwrap_err();
+        assert!(
+            error.contains("[providers.openai]") && error.contains("https://"),
+            "{error}"
+        );
+        assert!(!error.contains("secret"), "{error}");
+        assert_eq!(check(url, None), Ok(()), "{url}");
+        assert_eq!(check(url, Some(" ")), Ok(()), "{url}");
+    }
+}
+
+#[test]
+fn writes_create_the_file_behind_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    fs::create_dir(at("dot")).unwrap();
+    std::os::unix::fs::symlink("second", at("first")).unwrap();
+    std::os::unix::fs::symlink("dot/file", at("second")).unwrap();
+    write_atomic(&at("first"), b"x", 0o600).unwrap();
+    assert_eq!(fs::read(at("dot/file")).unwrap(), b"x");
+    assert!(at("first").is_symlink() && at("second").is_symlink());
+
+    std::os::unix::fs::symlink("loop", at("loop")).unwrap();
+    assert!(write_atomic(&at("loop"), b"x", 0o600).is_err());
+    assert!(at("loop").is_symlink());
 }

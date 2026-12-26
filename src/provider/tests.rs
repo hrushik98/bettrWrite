@@ -84,7 +84,9 @@ fn config_for(name: &str, url: &str) -> Config {
 }
 
 fn run(config: &Config, name: &str, mode: Mode) -> Result<Reply> {
-    complete_with(config, name, mode, "Fix it", "some txet", &|_| None)
+    let mut config = config.clone();
+    config.general.provider = name.into();
+    complete_with(&config, None, mode, "Fix it", "some txet", &|_| None)
 }
 
 fn error(config: &Config, name: &str) -> String {
@@ -317,7 +319,7 @@ fn long_text_survives_both_ways() {
     assert!(text.len() > 200_000);
     let server = serve("200 OK", answer(&text, "stop"));
     let config = config_for("deepseek", &server.url);
-    let reply = complete_with(&config, "deepseek", Mode::Fast, "s", &text, &|_| None).unwrap();
+    let reply = complete_with(&config, None, Mode::Fast, "s", &text, &|_| None).unwrap();
     assert!(reply.text == text);
     let request = server.requests.recv().unwrap();
     assert!(request.body["messages"][1]["content"] == text);
@@ -366,4 +368,129 @@ fn ollama_models_are_listed() {
         .unwrap();
     });
     assert_eq!(ollama_models(&url).unwrap(), ["mistral:latest", "qwen3:4b"]);
+}
+
+#[test]
+fn a_provider_named_by_an_action_never_falls_back() {
+    let down = serve("503 Service Unavailable", "{}".into());
+    let other = serve("200 OK", answer("leaked", "stop"));
+    let mut config = config_for("ollama", &down.url);
+    let deepseek = config.providers.get_mut("deepseek").unwrap();
+    deepseek.base_url = other.url.clone();
+    deepseek.api_key = Some("sk-secret".into());
+    config.general.provider = "deepseek".into();
+    config.general.fallback = vec!["deepseek".into()];
+    let ask = |own| complete_with(&config, own, Mode::Fast, "s", "private", &|_| None);
+    let error = ask(Some("ollama")).err().unwrap().to_string();
+    assert!(error.contains("ollama has a problem"), "{error}");
+    assert!(other.requests.try_recv().is_err());
+    assert_eq!(ask(None).unwrap().provider, "deepseek");
+}
+
+#[test]
+fn text_from_servers_has_no_control_characters() {
+    let nasty = "bad \u{1b}]0;PWNED\u{7}\u{1b}[31m\nred\u{9b}2J \u{202e}sk-secret";
+    let is_clean = |text: &str| !text.contains(['\u{1b}', '\u{7}', '\u{9b}', '\u{202e}']);
+    for (head, body) in [
+        (
+            "400 Bad Request",
+            json!({ "error": { "message": nasty } }).to_string(),
+        ),
+        ("200 OK", json!({ "error": nasty }).to_string()),
+        ("200 OK", answer("x", nasty)),
+        (
+            "200 OK",
+            json!({ "choices": [{ "message": { "refusal": nasty } }] }).to_string(),
+        ),
+    ] {
+        let server = serve(head, body);
+        let error = error(&config_for("deepseek", &server.url), "deepseek");
+        assert!(error.contains("PWNED") && is_clean(&error), "{error:?}");
+    }
+    assert_eq!(printable("Zażółć 🙂"), "Zażółć 🙂");
+}
+
+#[test]
+fn environment_keys_need_https_too() {
+    let mut provider = config::defaults().providers["deepseek"].clone();
+    provider.base_url = "http://192.168.1.5".into();
+    let error = api_key("deepseek", &provider, &|_| Some("sk-secret".into())).unwrap_err();
+    assert!(
+        error.contains("unencrypted") && !error.contains("secret"),
+        "{error}"
+    );
+}
+
+/// Not a test: `loopback_ignores_the_proxy` runs it with a proxy in the environment.
+#[test]
+#[ignore]
+fn request_with_proxy() {
+    if let Ok(url) = std::env::var("TEST_SERVER") {
+        let config = config_for("ollama", &url);
+        let reply = run(&config, "ollama", Mode::Fast).unwrap();
+        assert_eq!(reply.text, "some text");
+        assert!(ollama_models(&url).is_some());
+        // Fails, but only after asking the proxy
+        let _ = run(
+            &config_for("ollama", "http://ai.example.test"),
+            "ollama",
+            Mode::Fast,
+        );
+    }
+}
+
+#[test]
+fn loopback_ignores_the_proxy() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut first = [0; 4];
+            stream.peek(&mut first).unwrap();
+            let body = if &first == b"POST" {
+                read_request(&stream);
+                r#"{"message":{"content":"some text"},"done":true}"#
+            } else {
+                BufReader::new(&stream)
+                    .read_line(&mut String::new())
+                    .unwrap();
+                r#"{"models":[]}"#
+            };
+            let length = body.len();
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            );
+        }
+    });
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let (sender, asked) = channel();
+    thread::spawn(move || {
+        for stream in proxy.incoming() {
+            let mut stream = stream.unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            sender.send(line).unwrap();
+            let _ = write!(stream, "HTTP/1.1 502 No\r\n\r\n");
+        }
+    });
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "provider::tests::request_with_proxy",
+            "--exact",
+            "--ignored",
+        ])
+        .env("TEST_SERVER", url)
+        .env("http_proxy", &proxy_url)
+        .env("HTTP_PROXY", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let asked: Vec<String> = asked.try_iter().collect();
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert!(asked[0].contains("ai.example.test"), "{asked:?}");
 }

@@ -12,7 +12,18 @@ pub struct Import {
     pub has_key: bool,
 }
 
+/// The shortcut that the installers created. People could change its keys and prompt.
 const GRAMMAR: &str = "grammar_correct";
+const GRAMMAR_KEYS: &str = "ctrl+e";
+/// Its prompt in the last version, and in the ones before
+const GRAMMAR_PROMPTS: [&str; 2] = [
+    "You are a helpful assistant that corrects grammar and spelling errors in the provided text \
+     without changing its meaning or tone. Only fix errors - don't rewrite the text. Keep line \
+     breaks and indentation exactly as they are. Output ONLY the corrected text.",
+    "You are a helpful assistant that corrects grammar and spelling errors in the provided text \
+     without changing its meaning or tone. Only fix errors - don't rewrite the text. Output ONLY \
+     the corrected text.",
+];
 
 /// A shortcut whose backend we know.
 struct Shortcut<'a> {
@@ -49,22 +60,31 @@ pub fn import(text: &str) -> Result<Import> {
             let value = settings[format!("{name}_{suffix}")].as_str()?.trim();
             (!value.is_empty() && value != "YOUR_OPENAI_API_KEY_OR_NULL").then(|| value.to_owned())
         };
-        if let Some(key) = setting("api_key") {
-            provider.api_key = Some(key);
-            *has_key = true;
-        }
+        let key = setting("api_key");
+        *has_key |= key.is_some();
         if let Some(url) = setting("base_url") {
             // curl accepted an address without http://
+            let plain = format!("http://{url}");
             let url = if url.contains("://") {
                 url
+            } else if key.is_none() || config::may_send_key(&plain) {
+                plain
             } else {
-                format!("http://{url}")
+                format!("https://{url}")
             };
             if config::is_http_url(&url) {
                 provider.base_url = url;
             } else {
                 notes.push(format!("Skipped the {name} address, which isn't valid"));
             }
+        }
+        if key.is_some() && !config::may_send_key(&provider.base_url) {
+            notes.push(format!(
+                "Skipped the {name} key: {} starts with http://, so it would be sent unencrypted",
+                provider.base_url
+            ));
+        } else {
+            provider.api_key = key;
         }
     }
 
@@ -95,12 +115,16 @@ pub fn import(text: &str) -> Result<Import> {
 
     for shortcut in &shortcuts {
         let keys = shortcut.json["keys"].as_str().unwrap_or_default();
+        let prompt = shortcut.json["prompt"].as_str().unwrap_or_default().trim();
+        if shortcut.id == GRAMMAR && GRAMMAR_PROMPTS.contains(&prompt) {
+            import_grammar_keys(keys, config, notes);
+            continue;
+        }
         if shortcut.id == GRAMMAR {
             notes.push(format!(
-                "The grammar shortcut ({keys}) is now the action \"fix\" on ctrl+alt+e, with a \
-                 new prompt"
+                "Your grammar shortcut has its own prompt, so it is the action \"{GRAMMAR}\". \
+                 The new action \"fix\" does the same with our prompt"
             ));
-            continue;
         }
         let (provider, mode) = provider_for(shortcut, config);
         let id = unused_id(shortcut.id, config);
@@ -122,7 +146,7 @@ pub fn import(text: &str) -> Result<Import> {
         config.actions.push(Action {
             name: name_from(&id),
             id,
-            prompt: shortcut.json["prompt"].as_str().unwrap_or_default().into(),
+            prompt: prompt.into(),
             hotkey,
             provider: Some(provider),
             mode: Some(mode),
@@ -134,6 +158,31 @@ pub fn import(text: &str) -> Result<Import> {
         config.general.provider = first.backend.to_owned();
     }
     Ok(result)
+}
+
+/// The old grammar shortcut with its own prompt becomes `fix`, which has a better one.
+fn import_grammar_keys(keys: &str, config: &mut Config, notes: &mut Vec<String>) {
+    let new = hotkey(keys).filter(|new| new != GRAMMAR_KEYS);
+    let fix = config.actions.iter().position(|action| action.id == "fix");
+    let Some(fix) = fix else { return };
+    let default = config.actions[fix].hotkey.take();
+    let reason = match new {
+        Some(new) if !is_used(&new, config) => {
+            notes.push(format!(
+                "The grammar shortcut is now the action \"fix\", still on {new}, with a new prompt"
+            ));
+            config.actions[fix].hotkey = Some(new);
+            return;
+        }
+        Some(new) => format!(", because {new} is already used"),
+        None if hotkey(keys).is_none() => format!(", because \"{keys}\" can't be converted"),
+        None => format!(" (it was {keys}, which other apps use too)"),
+    };
+    notes.push(format!(
+        "The grammar shortcut is now the action \"fix\" on {}, with a new prompt{reason}",
+        default.as_deref().unwrap_or("no hotkey"),
+    ));
+    config.actions[fix].hotkey = default;
 }
 
 fn read_shortcut<'a>(id: &'a str, json: &'a Value, config: &Config) -> Option<Shortcut<'a>> {

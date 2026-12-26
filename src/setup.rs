@@ -58,14 +58,18 @@ pub struct UninstallArgs {
     yes: bool,
 }
 
+/// Hotkeys that don't work, with the reason.
+type Unavailable = Vec<(String, String)>;
+
 /// Everything setup needs to know about the system, so tests can use folders of their own.
 struct Context {
     home: PathBuf,
     config_home: PathBuf,
+    state_home: PathBuf,
     runtime_dir: Option<PathBuf>,
     program: PathBuf,
     env: fn(&str) -> Option<String>,
-    check_hotkeys: fn(&[Hotkey]) -> Result<Vec<(String, String)>>,
+    check_hotkeys: fn(&[Hotkey]) -> Result<Unavailable>,
 }
 
 impl Context {
@@ -75,8 +79,13 @@ impl Context {
             "Run this as your normal user, without sudo"
         );
         let env = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        let home = config::home_dir()?;
+        let state_home = env("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
         Ok(Self {
-            home: config::home_dir()?,
+            state_home: state_home.unwrap_or_else(|| home.join(".local/state")),
+            home,
             config_home: config::xdg_config_home()?,
             runtime_dir: env("XDG_RUNTIME_DIR").map(PathBuf::from),
             program: std::env::current_exe().context("Can't find the bettrwrite program")?,
@@ -164,6 +173,7 @@ fn run_setup(ctx: &Context, args: &SetupArgs, key: Option<String>, prompt: &Prom
 
     // The settings are safe now, so report problems but do the remaining steps
     let mut problems = Vec::new();
+    let mut works = true;
     // Shown last, so it isn't overlooked
     let mut warning = None;
     let name = config.general.provider.clone();
@@ -184,11 +194,12 @@ fn run_setup(ctx: &Context, args: &SetupArgs, key: Option<String>, prompt: &Prom
                 let question = "Another API key (hidden, press Enter to skip)";
                 let key = prompt.secret(question)?;
                 if provider::is_valid_key(&key) {
-                    set_key(&mut config, &name, key);
+                    set_key(&mut config, &name, Some(key));
                     save(&config)?;
                     continue;
                 }
             }
+            works = false;
             let problem = format!("The settings are saved, but the test failed: {error:#}");
             if args.check {
                 problems.push(problem);
@@ -198,22 +209,41 @@ fn run_setup(ctx: &Context, args: &SetupArgs, key: Option<String>, prompt: &Prom
             break;
         }
     } else if !has_key {
+        works = false;
         warning = Some(format!(
             "bettrWrite can't work yet: there is no API key for {name}. \
              Run `bettrwrite setup` again to enter one."
         ));
     }
-    match xbindkeys::retire(&ctx.home) {
-        Ok(done) => done.iter().for_each(|line| println!("{line}")),
-        Err(e) => problems.push(format!("The old version is still active: {e:#}")),
-    }
+
+    // Two setups at once would undo each other's steps
+    let folder = fs::File::open(ctx.config_dir())?;
+    folder.lock().context("Can't lock the settings folder")?;
+    let has_old = xbindkeys::has_ours(&ctx.home)?;
+    let can_start = !args.no_start && (ctx.env)("DISPLAY").is_some();
     if ctx.is_wayland() {
         print_wayland_help(ctx);
-    } else {
-        match start_at_login(ctx, args.no_start, &config) {
+        if has_old {
+            retire_on_wayland(ctx, prompt)?;
+        }
+    } else if has_old && !(works && can_start) {
+        let when = if works { "" } else { ", once that is fixed," };
+        println!(
+            "\nThe old version stays active. To switch to the new one, run `bettrwrite setup` \
+             again{when} in your desktop session."
+        );
+    } else if can_start {
+        match start(ctx, &config) {
             Ok(unavailable) => print_hotkeys(&config, &unavailable),
+            Err(e) if has_old => problems.push(format!("Kept the old version. {e:#}")),
             Err(e) => problems.push(format!("{e:#}")),
         }
+    } else {
+        write_autostart(ctx)?;
+        if !args.no_start {
+            println!("There is no desktop here, so the hotkeys work from the next login");
+        }
+        print_hotkeys(&config, &Vec::new());
     }
     ensure!(problems.is_empty(), problems.join("\n"));
     if let Some(warning) = warning {
@@ -222,14 +252,14 @@ fn run_setup(ctx: &Context, args: &SetupArgs, key: Option<String>, prompt: &Prom
     Ok(())
 }
 
-/// Imported shortcuts can have a copy of the provider with another model, so change those too.
-fn set_key(config: &mut Config, name: &str, key: String) {
+/// Set the key of a provider, and of its copies: imported shortcuts can have one with another model.
+fn set_key(config: &mut Config, name: &str, key: Option<String>) {
     let before = config.providers[name].clone();
     for provider in config.providers.values_mut() {
         if (&provider.base_url, &provider.api_key, &provider.api_key_env)
             == (&before.base_url, &before.api_key, &before.api_key_env)
         {
-            provider.api_key = Some(key.clone());
+            provider.api_key.clone_from(&key);
         }
     }
 }
@@ -257,7 +287,7 @@ fn starting_config(ctx: &Context) -> Result<Config> {
     })?;
     println!("Imported the old settings from {}", file.display());
     for note in &import.notes {
-        println!("  {note}");
+        println!("  {}", provider::printable(note));
     }
     if import.has_key {
         println!("  That file still contains your API key. Delete it when you no longer need it.");
@@ -273,7 +303,7 @@ fn choose_provider(
     prompt: &Prompt,
     env: fn(&str) -> Option<String>,
 ) -> Result<()> {
-    let mut defaults = config::defaults().providers;
+    let defaults = config::defaults().providers;
     let known: BTreeSet<String> = config
         .providers
         .keys()
@@ -313,7 +343,7 @@ fn choose_provider(
         .providers
         .get(&name)
         .cloned()
-        .or_else(|| defaults.remove(&name))
+        .or_else(|| defaults.get(&name).cloned())
         .context("known providers exist")?;
     let before = provider.clone();
     let is_ollama = provider.kind == ProviderKind::Ollama;
@@ -332,9 +362,36 @@ fn choose_provider(
         println!("{problem}");
     };
 
+    let moved = !config::is_same_server(&before.base_url, &provider.base_url);
+    let mut asks_key = !is_ollama;
+    if moved {
+        // The key belongs to the old address, so the new one must not get it
+        let variable = before.api_key_env.as_deref();
+        let had_key = before.api_key.is_some() || variable.and_then(env).is_some();
+        provider.api_key = None;
+        provider.api_key_env = defaults
+            .get(&name)
+            .filter(|default| config::is_same_server(&default.base_url, &provider.base_url))
+            .and_then(|default| default.api_key_env.clone());
+        let has_own_key = provider.api_key_env.as_deref().and_then(env).is_some();
+        asks_key = had_key || !is_ollama;
+        if !config::may_send_key(&provider.base_url) {
+            asks_key = false;
+            if had_key {
+                println!("That address isn't encrypted (http://), so no API key is sent to it.");
+            }
+        } else if had_key && key.is_none() && !has_own_key {
+            ensure!(
+                prompt.interactive,
+                "The API key for {name} belongs to another address, so it isn't sent to the new \
+                 one. Pass the key for the new address with --api-key-stdin."
+            );
+            println!("The API key you had belongs to another address, so it isn't used here.");
+        }
+    }
     if key.is_some() {
         provider.api_key = key;
-    } else if !is_ollama {
+    } else if asks_key {
         let variable = provider.api_key_env.clone();
         let from_env = variable
             .as_deref()
@@ -362,10 +419,13 @@ fn choose_provider(
             _ if prompt.interactive => {
                 let enter = if provider.api_key.is_some() {
                     "press Enter to keep the saved one"
+                } else if moved {
+                    "press Enter if it needs none"
                 } else {
                     "press Enter to skip"
                 };
-                if let Some(page) = key_page(&name).filter(|_| provider.api_key.is_none()) {
+                if let Some(page) = key_page(&name).filter(|_| provider.api_key.is_none() && !moved)
+                {
                     println!("Get an API key at {page}");
                 }
                 loop {
@@ -399,13 +459,15 @@ fn choose_provider(
     };
     config::set_model(&name, &mut provider, model.trim());
 
-    // Imported shortcuts can have a copy of this provider with another model
-    for other in config.providers.values_mut() {
-        if (&other.base_url, &other.api_key, &other.api_key_env)
-            == (&before.base_url, &before.api_key, &before.api_key_env)
-        {
-            other.api_key.clone_from(&provider.api_key);
+    if moved {
+        let left = config.providers.iter().filter(|(other, provider)| {
+            **other != name && config::is_same_server(&provider.base_url, &before.base_url)
+        });
+        for (other, _) in left {
+            println!("[providers.{other}] in config.toml still uses the old address");
         }
+    } else if config.providers.contains_key(&name) {
+        set_key(config, &name, provider.api_key.clone());
     }
     config.providers.insert(name, provider);
     Ok(())
@@ -431,15 +493,13 @@ fn suggest_ollama_model(base_url: &str, current: String) -> String {
 }
 
 fn check(config: &Config) -> Result<String> {
-    let mut config = config.clone();
-    // A fallback would hide that the chosen provider doesn't work
-    config.general.fallback.clear();
     let name = &config.general.provider;
     println!("Asking {name}…");
     let start = Instant::now();
+    // Naming the provider rules out a fallback, which would hide that it doesn't work
     provider::complete(
-        &config,
-        name,
+        config,
+        Some(name),
         Mode::Fast,
         "Correct the spelling. Output only the text.",
         "Helo world",
@@ -448,30 +508,60 @@ fn check(config: &Config) -> Result<String> {
     Ok(format!("It works: {name} answered in {seconds:.1} s"))
 }
 
-/// Returns the hotkeys that don't work, with the reason.
-fn start_at_login(ctx: &Context, no_start: bool, config: &Config) -> Result<Vec<(String, String)>> {
+fn write_autostart(ctx: &Context) -> Result<()> {
     let file = ctx.autostart_file();
     let folder = file.parent().context("Not a file path")?;
     fs::create_dir_all(folder).with_context(|| format!("Can't create {}", folder.display()))?;
     config::write_atomic(&file, desktop_entry(&ctx.program)?.as_bytes(), 0o644)?;
     println!("bettrWrite starts when you log in ({})", file.display());
+    Ok(())
+}
 
-    if no_start {
-        return Ok(Vec::new());
-    }
-    if (ctx.env)("DISPLAY").is_none() {
-        println!("There is no desktop here, so the hotkeys work from the next login");
-        return Ok(Vec::new());
-    }
+/// Replace the old version with the running daemon, or keep it if that fails. Returns the hotkeys
+/// that don't work, with the reason.
+fn start(ctx: &Context, config: &Config) -> Result<Unavailable> {
     let lock = ctx.lock_file()?;
-    process::stop_daemon(&lock)?;
-    // Just for information: the daemon reports the same
-    let unavailable = (ctx.check_hotkeys)(&engine::hotkeys(config)).unwrap_or_default();
-    let mut command = Command::new(&ctx.program);
-    command.arg("daemon").current_dir(&ctx.home);
-    process::start_daemon(command, &lock)?;
-    println!("bettrWrite is running");
-    Ok(unavailable)
+    // Comes first, because the daemon can't use keys that xbindkeys still holds
+    let retired = xbindkeys::retire(&ctx.home)?;
+    let result = (|| {
+        process::stop_daemon(&lock)?;
+        // Just for information: the daemon reports the same
+        let unavailable = (ctx.check_hotkeys)(&engine::hotkeys(config)).unwrap_or_default();
+        let mut command = Command::new(&ctx.program);
+        command.arg("daemon").current_dir(&ctx.home);
+        process::start_daemon(command, &lock)?;
+        // Only now, so the next login doesn't start something that doesn't work
+        write_autostart(ctx).inspect_err(|_| {
+            let _ = process::stop_daemon(&lock);
+        })?;
+        Ok(unavailable)
+    })();
+    match result {
+        Ok(unavailable) => {
+            retired.done.iter().for_each(|line| println!("{line}"));
+            println!("bettrWrite is running");
+            Ok(unavailable)
+        }
+        Err(error) => match retired.undo(&ctx.home) {
+            Ok(()) => Err(error),
+            Err(undo) => Err(error.context(format!("The old version is incomplete ({undo:#})"))),
+        },
+    }
+}
+
+/// xbindkeys only sees keys pressed in XWayland apps, so the old version half works here. The new
+/// one doesn't work at all until people have added its shortcuts, which setup can't check.
+fn retire_on_wayland(ctx: &Context, prompt: &Prompt) -> Result<()> {
+    println!("\nThe old version still works, but only in apps that use XWayland.");
+    if prompt.confirm("Do the new shortcuts work, so it can be removed?", false)? {
+        let retired = xbindkeys::retire(&ctx.home)?;
+        retired.done.iter().for_each(|line| println!("{line}"));
+    } else {
+        println!(
+            "It stays. Once the new shortcuts work, run `bettrwrite setup` again to remove it."
+        );
+    }
+    Ok(())
 }
 
 fn desktop_entry(program: &Path) -> Result<String> {
@@ -501,7 +591,7 @@ fn desktop_entry(program: &Path) -> Result<String> {
     ))
 }
 
-fn print_hotkeys(config: &Config, unavailable: &[(String, String)]) {
+fn print_hotkeys(config: &Config, unavailable: &Unavailable) {
     println!("\nSelect text in any app and press:");
     let actions = config
         .actions
@@ -545,22 +635,25 @@ fn print_wayland_help(ctx: &Context) {
 }
 
 fn run_uninstall(ctx: &Context, args: &UninstallArgs, prompt: &Prompt) -> Result<()> {
-    let settings = if args.purge {
-        settings_files(ctx)
-    } else {
-        Vec::new()
+    let has_old = match xbindkeys::has_ours(&ctx.home) {
+        Err(e) if args.purge => return Err(e),
+        result => result.unwrap_or(false),
     };
+    let mut leftovers = Leftovers::find(ctx);
     let mut purge = false;
-    if !settings.is_empty() {
-        println!("Your settings and saved API keys:");
-        settings
-            .iter()
-            .for_each(|file| println!("  {}", file.display()));
+    if args.purge && (has_old || !leftovers.delete.is_empty()) {
+        println!("This deletes your settings and saved API keys:");
+        for file in &leftovers.delete {
+            println!("  {}", file.display());
+        }
+        if has_old {
+            println!("  and the old version's shortcuts in ~/.xbindkeysrc");
+        }
         ensure!(
             args.yes || prompt.interactive,
-            "Add --yes to delete these files without being asked. Nothing was changed."
+            "Add --yes to delete these without being asked. Nothing was changed."
         );
-        purge = args.yes || prompt.confirm("Delete these files?", false)?;
+        purge = args.yes || prompt.confirm("Delete them?", false)?;
     }
 
     // Without a runtime folder there can't be a daemon either
@@ -577,39 +670,119 @@ fn run_uninstall(ctx: &Context, args: &UninstallArgs, prompt: &Prompt) -> Result
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => bail!("Can't remove {}: {e}", autostart.display()),
     }
-    if purge {
-        for file in &settings {
-            fs::remove_file(file).with_context(|| format!("Can't delete {}", file.display()))?;
-        }
-        for folder in [ctx.config_dir(), ctx.old_config_dir()] {
-            // Fails if someone keeps other files there, which are not ours to delete
-            let _ = fs::remove_dir(folder);
-        }
-        println!("Deleted the settings");
-    } else if ctx.config_file().exists() {
-        println!("Kept your settings in {}", ctx.config_dir().display());
-    }
     stopped?;
+    if purge {
+        if has_old {
+            // Its shortcuts would point to files that are gone, so stop here if this fails
+            let retired = xbindkeys::retire(&ctx.home).context("No settings were deleted")?;
+            retired.done.iter().for_each(|line| println!("{line}"));
+        }
+        // The daemon may have written more until it was stopped
+        leftovers = Leftovers::find(ctx);
+        leftovers.remove(ctx)?;
+    } else {
+        if ctx.config_file().exists() {
+            println!("Kept your settings in {}", ctx.config_dir().display());
+        }
+        if has_old {
+            println!(
+                "Kept the old version that uses xbindkeys. To remove it and all settings, run \
+                 `bettrwrite uninstall --purge`."
+            );
+        }
+    }
     println!("To finish, delete {}", ctx.program.display());
     Ok(())
 }
 
-/// Our files in the config folders, including those of the shell script version.
-fn settings_files(ctx: &Context) -> Vec<PathBuf> {
-    let folders = BTreeSet::from([ctx.config_dir(), ctx.old_config_dir()]);
-    let mut files: Vec<PathBuf> = folders
-        .iter()
-        .filter_map(|folder| fs::read_dir(folder).ok())
-        .flat_map(|entries| entries.flatten())
-        .filter(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            ["config.toml", "config.json", "bettrwrite.sh"].contains(&&*name)
-                // Left behind if setup crashed while writing
-                || name.starts_with(".config.toml.tmp-")
-        })
-        .map(|entry| entry.path())
-        .collect();
-    files.sort();
-    files
+/// Files of ours that `--purge` deletes.
+#[derive(Default)]
+struct Leftovers {
+    delete: Vec<PathBuf>,
+    /// Files that a link among `delete` points to. They are in a folder that people manage
+    /// themselves, like a dotfiles repository
+    linked: Vec<PathBuf>,
+}
+
+impl Leftovers {
+    fn find(ctx: &Context) -> Self {
+        let mut found = Self::default();
+        let settings: &[&str] = &["config.toml", "config.json", "bettrwrite.sh"];
+        for folder in BTreeSet::from([ctx.config_dir(), ctx.old_config_dir()]) {
+            found.add(&folder, settings);
+        }
+        if let Some(runtime_dir) = &ctx.runtime_dir {
+            let names = ["undo.json", "last-selection", "run.lock", "daemon.lock"];
+            found.add(&runtime_dir.join("bettrwrite"), &names);
+        }
+        found.add(&ctx.state_home.join("bettrwrite"), &["error.log"]);
+        // Written by the shell script version
+        let old_log = ctx.home.join("bettrwrite_errors.log");
+        if fs::symlink_metadata(&old_log).is_ok() {
+            found.add_file(old_log);
+        }
+        found
+    }
+
+    fn add(&mut self, folder: &Path, names: &[&str]) {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        let mut files: Vec<PathBuf> = entries
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                // The second kind is left behind if setup crashes while writing
+                names.contains(&&*name) || name.starts_with(".config.toml.tmp-")
+            })
+            .map(|entry| entry.path())
+            .collect();
+        files.sort();
+        if folder.is_symlink() && !files.is_empty() {
+            self.delete.push(folder.to_owned());
+            self.linked
+                .extend(files.iter().filter_map(|file| fs::canonicalize(file).ok()));
+        } else {
+            files.into_iter().for_each(|file| self.add_file(file));
+        }
+    }
+
+    fn add_file(&mut self, file: PathBuf) {
+        if file.is_symlink() {
+            self.linked.extend(fs::canonicalize(&file).ok());
+        }
+        self.delete.push(file);
+    }
+
+    fn remove(self, ctx: &Context) -> Result<()> {
+        let mut problems = Vec::new();
+        for file in &self.delete {
+            match fs::remove_file(file) {
+                Ok(()) => println!("Deleted {}", file.display()),
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => problems.push(format!("Can't delete {}: {e}", file.display())),
+            }
+        }
+        let mut folders = BTreeSet::from([ctx.config_dir(), ctx.old_config_dir()]);
+        folders.insert(ctx.state_home.join("bettrwrite"));
+        folders.extend(ctx.runtime_dir.iter().map(|dir| dir.join("bettrwrite")));
+        for folder in folders {
+            // Fails if there are other files, which are not ours to delete
+            if fs::remove_dir(&folder).is_err() && folder.is_dir() {
+                println!("Kept the other files in {}", folder.display());
+            }
+        }
+        for file in &self.linked {
+            println!(
+                "Kept {}, which your settings were a link to. It can contain API keys.",
+                file.display()
+            );
+        }
+        for file in xbindkeys::backups(&ctx.home) {
+            println!(
+                "Kept {}, your xbindkeys shortcuts from before",
+                file.display()
+            );
+        }
+        ensure!(problems.is_empty(), problems.join("\n"));
+        Ok(())
+    }
 }

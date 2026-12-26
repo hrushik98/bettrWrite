@@ -29,7 +29,8 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Everything outside the desktop itself, so tests can stand in for it.
 trait Host {
-    fn complete(&self, provider: &str, mode: Mode, system: &str, text: &str) -> Result<Reply>;
+    /// `own` is the provider that the action itself names, if any.
+    fn complete(&self, own: Option<&str>, mode: Mode, system: &str, text: &str) -> Result<Reply>;
     fn ask(&self, request: &Request) -> Result<Response>;
     fn notify(&self, message: &str);
     fn sleep(&self, duration: Duration);
@@ -44,8 +45,8 @@ struct Desktop<'a> {
 }
 
 impl Host for Desktop<'_> {
-    fn complete(&self, provider: &str, mode: Mode, system: &str, text: &str) -> Result<Reply> {
-        provider::complete(&self.config, provider, mode, system, text)
+    fn complete(&self, own: Option<&str>, mode: Mode, system: &str, text: &str) -> Result<Reply> {
+        provider::complete(&self.config, own, mode, system, text)
     }
 
     fn ask(&self, request: &Request) -> Result<Response> {
@@ -281,7 +282,7 @@ fn process(
         .unwrap_or(&config.general.provider);
     let mode = action.mode.unwrap_or(config.general.mode);
     let system = system_prompt(&action, &config.general.dictionary, text);
-    let reply = host.complete(provider, mode, &system, text)?;
+    let reply = host.complete(action.provider.as_deref(), mode, &system, text)?;
     // Many apps drop everything after a NUL
     let answer = reply.text.replace('\0', "");
     let answer = answer.trim();
@@ -982,12 +983,12 @@ mod tests {
     }
 
     impl Host for Fake {
-        fn complete(&self, provider: &str, _: Mode, system: &str, text: &str) -> Result<Reply> {
+        fn complete(&self, own: Option<&str>, _: Mode, system: &str, text: &str) -> Result<Reply> {
             self.sent.borrow_mut().push((system.into(), text.into()));
             (self.meanwhile)(self);
             Ok(Reply {
                 text: self.reply.clone(),
-                provider: provider.into(),
+                provider: own.unwrap_or("deepseek").into(),
             })
         }
         fn ask(&self, request: &Request) -> Result<Response> {
@@ -1336,13 +1337,7 @@ mod tests {
                         let start = std::time::Instant::now();
                         let mode = action.mode.unwrap_or(config.general.mode);
                         let system = system_prompt(&action, &["bettrWrite".into()], sample);
-                        let reply = provider::complete(
-                            config,
-                            &config.general.provider,
-                            mode,
-                            &system,
-                            sample,
-                        );
+                        let reply = provider::complete(config, None, mode, &system, sample);
                         let text =
                             reply.map_or_else(|error| format!("ERROR {error:#}"), |r| r.text);
                         println!(

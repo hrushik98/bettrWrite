@@ -6,6 +6,7 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::config::{Action, load_from, render};
+use xbindkeys::retire;
 
 const OLD_CONFIG: &str = r#"{
   "settings": {
@@ -17,7 +18,7 @@ const OLD_CONFIG: &str = r#"{
     { "id": "summarize_short", "keys": "control + shift + s", "backend": "ollama",
       "model": "mistral:latest", "prompt": "Summarize", "ollama_options": { "temperature": 0.6 } },
     { "id": "grammar_correct", "keys": "control + e", "backend": "deepseek",
-      "model": "deepseek-flash", "prompt": "Old prompt",
+      "model": "deepseek-flash", "prompt": "You are a helpful assistant that corrects grammar and spelling errors in the provided text without changing its meaning or tone. Only fix errors - don't rewrite the text. Output ONLY the corrected text.",
       "ollama_options": { "temperature": 0.3 }, "openai_options": { "temperature": 0.3 },
       "deepseek_options": { "temperature": 0.3, "thinking": { "type": "enabled" }, "reasoning_effort": "low" } },
     { "id": "translate", "keys": "alt + F5", "backend": "deepseek", "model": "deepseek-flash",
@@ -42,6 +43,7 @@ fn context() -> (TempDir, Context) {
     fs::create_dir(dir.path().join("run")).unwrap();
     let context = Context {
         config_home: home.join(".config"),
+        state_home: home.join(".local/state"),
         home,
         runtime_dir: Some(dir.path().join("run")),
         program: "/opt/my apps/bettrwrite".into(),
@@ -50,6 +52,34 @@ fn context() -> (TempDir, Context) {
     };
     (dir, context)
 }
+
+/// Like `context`, but with a desktop where the daemon starts.
+fn desktop_context() -> (TempDir, Context) {
+    let (dir, mut ctx) = context();
+    ctx.env = |name| (name == "DISPLAY").then(|| ":none".into());
+    // Setup runs `<program> daemon` in the home folder, so with a shell as the program this script
+    // is the daemon. Writing a program here instead can fail while another test starts a process.
+    ctx.program = ctx.home.join("sh");
+    symlink("/bin/sh", &ctx.program).unwrap();
+    let lock = ctx.lock_file().unwrap();
+    fs::create_dir(lock.parent().unwrap()).unwrap();
+    let script = format!(
+        "FAKE_DAEMON_LOCK='{}' exec '{}' {}",
+        lock.display(),
+        std::env::current_exe().unwrap().display(),
+        FAKE_DAEMON.join(" "),
+    );
+    fs::write(ctx.home.join("daemon"), script).unwrap();
+    (dir, ctx)
+}
+
+/// `daemon` comes first, as for the real one. As a test name it matches nothing.
+const FAKE_DAEMON: [&str; 4] = [
+    "daemon",
+    "setup::tests::fake_daemon",
+    "--exact",
+    "--ignored",
+];
 
 fn setup_with(ctx: &Context, args: SetupArgs, key: Option<&str>) -> Result<()> {
     let prompt = Prompt { interactive: false };
@@ -226,7 +256,7 @@ fn wayland_has_no_autostart() {
 
 #[test]
 fn import_from_the_shell_script_version() {
-    let (_dir, ctx) = context();
+    let (_dir, ctx) = desktop_context();
     let old = ctx.old_config_dir().join("config.json");
     write(&old, OLD_CONFIG);
     let before = "\"xterm\"\n  control+shift + q\n";
@@ -305,6 +335,7 @@ fn import_from_the_shell_script_version() {
         again.providers["deepseek_translate"].api_key.as_deref(),
         Some("sk-new")
     );
+    process::stop_daemon(&ctx.lock_file().unwrap()).unwrap();
 }
 
 #[test]
@@ -388,8 +419,11 @@ fn only_our_bindings_are_removed() {
 const OUR_AUTOSTART: &str = "[Desktop Entry]\nType=Application\nName=XBindKeys\n\
     Comment=Starts xbindkeys for custom keyboard shortcuts (used by bettrWrite)\nExec=xbindkeys\n";
 
-/// A process that looks like xbindkeys for this home folder. SIGHUP makes it create a file.
-struct FakeXbindkeys(Child);
+/// A process that looks like xbindkeys for this home folder.
+struct FakeXbindkeys {
+    child: Child,
+    home: PathBuf,
+}
 
 impl FakeXbindkeys {
     fn start(dir: &Path, home: &Path, args: &[&str]) -> Self {
@@ -397,8 +431,8 @@ impl FakeXbindkeys {
         if !program.exists() {
             symlink("/bin/bash", &program).unwrap();
         }
-        let script = "trap 'touch \"$HOME/reloaded\"' HUP; touch \"$HOME/ready\"; \
-            while :; do read -rt 0.05 <> <(:); done";
+        // Waits without starting other processes, which would look like xbindkeys too for a moment
+        let script = "cd; [ -p pipe ] || mkfifo pipe; exec 3<>pipe; : >ready; read <&3";
         let child = Command::new(program)
             .args(["-c", script, "x"])
             .args(args)
@@ -407,21 +441,28 @@ impl FakeXbindkeys {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let fake = Self(child);
+        let fake = Self {
+            child,
+            home: home.to_owned(),
+        };
         wait_for(|| home.join("ready").exists());
         fs::remove_file(home.join("ready")).unwrap();
         fake
     }
 
     fn is_running(&mut self) -> bool {
-        self.0.try_wait().unwrap().is_none()
+        self.child.try_wait().unwrap().is_none()
     }
 }
 
 impl Drop for FakeXbindkeys {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        // Setup may have started it again
+        for process in process::xbindkeys(&self.home) {
+            let _ = process.stop();
+        }
     }
 }
 
@@ -448,7 +489,7 @@ fn xbindkeys_stops_when_nothing_is_left() {
     let autostart = ctx.home.join(".config/autostart/xbindkeys.desktop");
     write(&autostart, OUR_AUTOSTART);
 
-    xbindkeys::retire(&ctx.home).unwrap();
+    retire(&ctx.home).unwrap();
     assert!(!ours.is_running());
     assert!(other_user.is_running() && other_file.is_running());
     assert!(!autostart.exists());
@@ -458,15 +499,15 @@ fn xbindkeys_stops_when_nothing_is_left() {
     assert_eq!(fs::read_to_string(&backup).unwrap(), text);
 
     // Nothing to do the second time, and a later backup doesn't replace the first
-    assert!(xbindkeys::retire(&ctx.home).unwrap().is_empty());
+    assert!(retire(&ctx.home).unwrap().done.is_empty());
     write(&rc, &format!("# new\n{text}"));
-    xbindkeys::retire(&ctx.home).unwrap();
+    retire(&ctx.home).unwrap();
     assert_eq!(fs::read_to_string(&backup).unwrap(), text);
     assert!(ctx.home.join(".xbindkeysrc.bettrwrite-backup-2").exists());
 }
 
 #[test]
-fn xbindkeys_reloads_when_others_are_left() {
+fn xbindkeys_restarts_when_others_are_left() {
     let (dir, ctx) = context();
     let mut running = FakeXbindkeys::start(dir.path(), &ctx.home, &[]);
     let rc = ctx.home.join(".xbindkeysrc");
@@ -477,16 +518,16 @@ fn xbindkeys_reloads_when_others_are_left() {
     let autostart = ctx.home.join(".config/autostart/xbindkeys.desktop");
     write(&autostart, OUR_AUTOSTART);
 
-    xbindkeys::retire(&ctx.home).unwrap();
-    wait_for(|| ctx.home.join("reloaded").exists());
-    assert!(running.is_running());
+    retire(&ctx.home).unwrap();
+    wait_for(|| ctx.home.join("ready").exists());
+    assert!(!running.is_running());
     assert!(autostart.exists());
 
     // Someone else's autostart entry stays even without bindings
     write(&rc, &old_bindings(&ctx.home));
     write(&autostart, "[Desktop Entry]\nExec=xbindkeys\n");
-    xbindkeys::retire(&ctx.home).unwrap();
-    assert!(!running.is_running());
+    retire(&ctx.home).unwrap();
+    assert!(process::xbindkeys(&ctx.home).is_empty());
     assert!(autostart.exists());
 }
 
@@ -505,15 +546,7 @@ fn fake_daemon() {
 
 fn fake_daemon_command(lock: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    // `daemon` comes first, as for the real one. As a test name it matches nothing
-    command
-        .args([
-            "daemon",
-            "setup::tests::fake_daemon",
-            "--exact",
-            "--ignored",
-        ])
-        .env("FAKE_DAEMON_LOCK", lock);
+    command.args(FAKE_DAEMON).env("FAKE_DAEMON_LOCK", lock);
     command
 }
 
@@ -577,13 +610,13 @@ fn uninstall_keeps_or_purges_the_settings() {
     uninstall_with(&ctx, true, true).unwrap();
     setup_with(&ctx, SetupArgs::default(), Some("sk-new")).unwrap();
     let rc = ctx.home.join(".xbindkeysrc");
-    write(&rc, &old_bindings(&ctx.home));
+    write(&rc, "\"xterm\"\n  F1\n");
     let autostart = ctx.home.join(".config/autostart/xbindkeys.desktop");
     write(&autostart, OUR_AUTOSTART);
     uninstall_with(&ctx, true, true).unwrap();
     assert!(!ctx.config_dir().exists());
 
-    assert_eq!(fs::read_to_string(&rc).unwrap(), old_bindings(&ctx.home));
+    assert_eq!(fs::read_to_string(&rc).unwrap(), "\"xterm\"\n  F1\n");
     assert!(autostart.exists());
 }
 
@@ -603,4 +636,290 @@ fn hidden_input_can_be_edited_and_cancelled() {
     for cancelled in [&b"sk\x03\n"[..], b"\x04", b"sk"] {
         assert!(read(cancelled).is_err());
     }
+}
+
+fn stop_running_daemon(ctx: &Context) -> bool {
+    process::stop_daemon(&ctx.lock_file().unwrap()).unwrap()
+}
+
+/// The old version as its installer left it, with xbindkeys running.
+fn install_old(dir: &Path, ctx: &Context) -> (String, FakeXbindkeys) {
+    let folder = ctx.old_config_dir();
+    write(&folder.join("config.json"), OLD_CONFIG);
+    write(&folder.join("bettrwrite.sh"), "#!/bin/bash");
+    let bindings = old_bindings(&ctx.home);
+    write(&ctx.home.join(".xbindkeysrc"), &bindings);
+    write(&old_autostart(ctx), OUR_AUTOSTART);
+    let running = FakeXbindkeys::start(dir, &ctx.home, &[]);
+    (bindings, running)
+}
+
+fn old_autostart(ctx: &Context) -> PathBuf {
+    ctx.home.join(".config/autostart/xbindkeys.desktop")
+}
+
+fn assert_old_is_active(ctx: &Context, bindings: &str) {
+    let rc = fs::read_to_string(ctx.home.join(".xbindkeysrc")).unwrap();
+    assert_eq!(rc, bindings);
+    assert_eq!(
+        fs::read_to_string(old_autostart(ctx)).unwrap(),
+        OUR_AUTOSTART
+    );
+    assert_eq!(process::xbindkeys(&ctx.home).len(), 1);
+    assert!(!ctx.autostart_file().exists());
+    assert_eq!(xbindkeys::backups(&ctx.home), [] as [PathBuf; 0]);
+}
+
+#[test]
+fn old_version_stays_until_the_new_one_runs() {
+    let (dir, mut ctx) = desktop_context();
+    let (bindings, mut running) = install_old(dir.path(), &ctx);
+    let desktop = ctx.env;
+
+    let no_start = SetupArgs {
+        no_start: true,
+        ..Default::default()
+    };
+    setup_with(&ctx, no_start, None).unwrap();
+    assert_old_is_active(&ctx, &bindings);
+
+    ctx.env = no_env;
+    setup_with(&ctx, SetupArgs::default(), None).unwrap();
+    assert_old_is_active(&ctx, &bindings);
+
+    ctx.env = |name| (name == "WAYLAND_DISPLAY").then(|| "wayland-0".into());
+    setup_with(&ctx, SetupArgs::default(), None).unwrap();
+    assert_old_is_active(&ctx, &bindings);
+
+    ctx.env = desktop;
+    let runtime_dir = ctx.runtime_dir.take();
+    let error = setup_with(&ctx, SetupArgs::default(), None).unwrap_err();
+    assert!(error.to_string().contains("XDG_RUNTIME_DIR"), "{error}");
+    assert_old_is_active(&ctx, &bindings);
+    ctx.runtime_dir = runtime_dir;
+
+    let failing_check = SetupArgs {
+        base_url: Some("http://127.0.0.1:1".into()),
+        check: true,
+        ..Default::default()
+    };
+    assert!(setup_with(&ctx, failing_check, Some("sk-new")).is_err());
+    assert_old_is_active(&ctx, &bindings);
+    assert!(running.is_running());
+
+    setup_with(&ctx, SetupArgs::default(), None).unwrap();
+    assert!(!running.is_running());
+    assert!(!old_autostart(&ctx).exists() && ctx.autostart_file().exists());
+    assert!(stop_running_daemon(&ctx));
+}
+
+#[test]
+fn old_version_comes_back_if_the_daemon_fails() {
+    let (dir, ctx) = desktop_context();
+    let (bindings, mut running) = install_old(dir.path(), &ctx);
+    write(&ctx.home.join("daemon"), "exit 3");
+    let error = setup_with(&ctx, SetupArgs::default(), None).unwrap_err();
+    assert!(
+        error.to_string().contains("Kept the old version"),
+        "{error}"
+    );
+    // The first process was stopped, and one like it started
+    assert!(!running.is_running());
+    wait_for(|| ctx.home.join("ready").exists());
+    assert_old_is_active(&ctx, &bindings);
+    for process in process::xbindkeys(&ctx.home) {
+        process.stop().unwrap();
+    }
+
+    // The same with other shortcuts
+    let mixed = format!("{bindings}\"xterm\"\n  F1\n");
+    write(&ctx.home.join(".xbindkeysrc"), &mixed);
+    let _running = FakeXbindkeys::start(dir.path(), &ctx.home, &[]);
+    setup_with(&ctx, SetupArgs::default(), None).unwrap_err();
+    assert_old_is_active(&ctx, &mixed);
+}
+
+#[test]
+fn failed_retirement_leaves_no_backups() {
+    let (_dir, ctx) = context();
+    let folder = ctx.home.join("dotfiles");
+    write(&folder.join("rc"), &old_bindings(&ctx.home));
+    symlink("dotfiles/rc", ctx.home.join(".xbindkeysrc")).unwrap();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(retire(&ctx.home).is_err());
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(xbindkeys::backups(&ctx.home), [] as [PathBuf; 0]);
+}
+
+/// Import a `config.json` that has only the grammar shortcut.
+fn import_grammar(keys: &str, prompt: &str) -> Config {
+    let shortcut = serde_json::json!({
+        "id": "grammar_correct", "keys": keys, "prompt": prompt, "backend": "deepseek",
+        "model": "deepseek-flash", "deepseek_options": { "temperature": 0.3 },
+    });
+    let json = serde_json::json!({ "settings": {}, "shortcuts": [shortcut] });
+    import::import(&json.to_string()).unwrap().config
+}
+
+#[test]
+fn customised_grammar_shortcut_is_kept() {
+    const LAST: &str = "You are a helpful assistant that corrects grammar and spelling errors in the provided text without changing its meaning or tone. Only fix errors - don't rewrite the text. Keep line breaks and indentation exactly as they are. Output ONLY the corrected text.";
+    let first = LAST.replace(" Keep line breaks and indentation exactly as they are.", "");
+    let defaults = config::defaults();
+    assert_eq!(
+        import_grammar("control + e", LAST).actions,
+        defaults.actions
+    );
+    assert_eq!(
+        import_grammar("control + e", &first).actions,
+        defaults.actions
+    );
+
+    let hotkey = |config: &Config, id: &str| action(config, id).hotkey.clone();
+    let custom_keys = import_grammar("alt + g", &first);
+    assert_eq!(custom_keys.actions.len(), defaults.actions.len());
+    assert_eq!(hotkey(&custom_keys, "fix").as_deref(), Some("alt+g"));
+    assert_eq!(
+        action(&custom_keys, "fix").prompt,
+        defaults.actions[0].prompt
+    );
+    // Can't be kept: used by another action, and a mouse button
+    for keys in ["control + alt + q", "b:8"] {
+        assert_eq!(import_grammar(keys, LAST).actions, defaults.actions);
+    }
+
+    let custom = import_grammar("control + e", "Correct my Telugu.");
+    assert_eq!(action(&custom, "fix"), &defaults.actions[0]);
+    let own = action(&custom, "grammar_correct");
+    assert_eq!(own.prompt, "Correct my Telugu.");
+    assert_eq!(own.hotkey.as_deref(), Some("ctrl+e"));
+}
+
+#[test]
+fn import_never_pairs_a_key_with_an_unencrypted_address() {
+    let import = |url: &str| {
+        let settings = serde_json::json!({ "deepseek_api_key": "sk-a", "deepseek_base_url": url });
+        let json = serde_json::json!({ "settings": settings, "shortcuts": [] });
+        let config = import::import(&json.to_string()).unwrap().config;
+        config::validate(&config, Path::new("x")).unwrap();
+        config.providers["deepseek"].clone()
+    };
+    let (lan, local) = (import("http://192.168.1.5"), import("localhost:8080"));
+    assert_eq!((&*lan.base_url, lan.api_key), ("http://192.168.1.5", None));
+    assert_eq!(local.base_url, "http://localhost:8080");
+    assert_eq!(local.api_key.as_deref(), Some("sk-a"));
+    assert_eq!(import("ai.example.com").base_url, "https://ai.example.com");
+}
+
+#[test]
+fn key_is_not_sent_to_a_new_address() {
+    let (_dir, mut ctx) = context();
+    setup_with(&ctx, SetupArgs::default(), Some("sk-one")).unwrap();
+    let before = fs::read_to_string(ctx.config_file()).unwrap();
+    let to = |url: &str| SetupArgs {
+        base_url: Some(url.into()),
+        ..Default::default()
+    };
+    let provider = |ctx: &Context| {
+        let config = load_from(&ctx.config_file()).unwrap();
+        config.providers["deepseek"].clone()
+    };
+
+    // The same server is fine
+    setup_with(&ctx, to("https://API.deepseek.com:443/v1"), None).unwrap();
+    assert_eq!(provider(&ctx).api_key.as_deref(), Some("sk-one"));
+    fs::write(ctx.config_file(), &before).unwrap();
+
+    for url in ["https://api.deepseek.com.evil.test", "http://127.0.0.1:1"] {
+        let error = setup_with(&ctx, to(url), None).unwrap_err().to_string();
+        assert!(error.contains("--api-key-stdin"), "{error}");
+        assert_eq!(fs::read_to_string(ctx.config_file()).unwrap(), before);
+    }
+    let error = setup_with(&ctx, to("http://192.168.1.5/v1"), Some("sk-two")).unwrap_err();
+    assert!(error.to_string().contains("unencrypted"), "{error}");
+    assert_eq!(fs::read_to_string(ctx.config_file()).unwrap(), before);
+
+    setup_with(&ctx, to("https://ai.example.test"), Some("sk-two")).unwrap();
+    assert_eq!(provider(&ctx).api_key.as_deref(), Some("sk-two"));
+    assert_eq!(provider(&ctx).api_key_env, None);
+    // Without encryption the key is dropped, for servers that need none
+    setup_with(&ctx, to("http://192.168.1.5/v1"), None).unwrap();
+    assert_eq!(provider(&ctx).api_key, None);
+
+    // A key from the environment belongs to the original address too
+    ctx.env = |name| (name == "DEEPSEEK_API_KEY").then(|| "sk-env".into());
+    setup_with(&ctx, to("https://ai.example.test"), None).unwrap();
+    assert_eq!(
+        (provider(&ctx).api_key, provider(&ctx).api_key_env),
+        (None, None)
+    );
+    setup_with(&ctx, to("https://api.deepseek.com"), None).unwrap();
+    assert_eq!(
+        provider(&ctx).api_key_env.as_deref(),
+        Some("DEEPSEEK_API_KEY")
+    );
+    assert!(setup_with(&ctx, to("https://ai.example.test"), None).is_err());
+}
+
+#[test]
+fn purge_deletes_everything_of_ours() {
+    let (_dir, ctx) = context();
+    setup_with(&ctx, SetupArgs::default(), Some("sk-new")).unwrap();
+    let runtime = ctx.runtime_dir.as_ref().unwrap().join("bettrwrite");
+    let state = ctx.state_home.join("bettrwrite");
+    let old_log = ctx.home.join("bettrwrite_errors.log");
+    for name in ["undo.json", "last-selection", "run.lock", "daemon.lock"] {
+        write(&runtime.join(name), "private");
+    }
+    write(&state.join("error.log"), "log");
+    write(&old_log, "log");
+    uninstall_with(&ctx, false, false).unwrap();
+    assert!(runtime.exists() && state.exists() && old_log.exists());
+    uninstall_with(&ctx, true, true).unwrap();
+    assert!(!runtime.exists() && !state.exists() && !old_log.exists());
+    assert!(!ctx.config_dir().exists());
+    assert!(ctx.state_home.exists());
+}
+
+#[test]
+fn purge_leaves_linked_files_and_names_them() {
+    let (_dir, ctx) = context();
+    let dotfiles = ctx.home.join("dotfiles");
+    let target = dotfiles.join("config.toml");
+    fs::create_dir(&dotfiles).unwrap();
+    fs::create_dir(ctx.config_dir()).unwrap();
+    // Setup writes to a file that a link expects, even if it isn't there yet
+    symlink("../../dotfiles/config.toml", ctx.config_file()).unwrap();
+    setup_with(&ctx, SetupArgs::default(), Some("sk-new")).unwrap();
+    assert!(ctx.config_file().is_symlink());
+    assert_eq!(mode_of(&target), 0o600);
+
+    let found = Leftovers::find(&ctx);
+    assert_eq!(found.delete, [ctx.config_file()]);
+    assert_eq!(found.linked, [fs::canonicalize(&target).unwrap()]);
+    uninstall_with(&ctx, true, true).unwrap();
+    assert!(!ctx.config_dir().exists() && target.exists());
+
+    // The same for a linked folder
+    symlink("../dotfiles", ctx.config_dir()).unwrap();
+    let found = Leftovers::find(&ctx);
+    assert_eq!(found.delete, [ctx.config_dir()]);
+    assert_eq!(found.linked, [fs::canonicalize(&target).unwrap()]);
+    uninstall_with(&ctx, true, true).unwrap();
+    assert!(!ctx.config_dir().is_symlink() && target.exists());
+}
+
+#[test]
+fn purge_retires_an_old_version_first() {
+    let (dir, ctx) = context();
+    let (bindings, mut running) = install_old(dir.path(), &ctx);
+    uninstall_with(&ctx, false, false).unwrap();
+    assert_old_is_active(&ctx, &bindings);
+    assert!(ctx.old_config_dir().join("bettrwrite.sh").exists());
+
+    uninstall_with(&ctx, true, true).unwrap();
+    assert!(!running.is_running());
+    assert!(!ctx.old_config_dir().exists() && !old_autostart(&ctx).exists());
+    assert!(!xbindkeys::has_ours(&ctx.home).unwrap());
+    assert_eq!(xbindkeys::backups(&ctx.home).len(), 1);
 }

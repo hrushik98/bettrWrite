@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::{ErrorKind, Write as _};
+use std::net::IpAddr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -233,6 +234,15 @@ pub fn validate(config: &Config, path: &Path) -> Result<()> {
             is_http_url(&provider.base_url),
             "{place}: `base_url` must be a web address like https://api.example.com/v1."
         );
+        let has_key = provider
+            .api_key
+            .as_ref()
+            .is_some_and(|key| !key.trim().is_empty());
+        ensure!(
+            !has_key || may_send_key(&provider.base_url),
+            "{place}: `base_url` starts with http://, so your API key would be sent unencrypted. \
+             Use https://, or remove `api_key` if that server needs none."
+        );
         ensure!(
             !provider.model.trim().is_empty(),
             "{place}: `model` is empty. Enter the name of the model to use."
@@ -267,6 +277,40 @@ pub fn is_http_url(url: &str) -> bool {
         .or_else(|| url.strip_prefix("http://"));
     rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
         && ureq::http::Uri::try_from(url).is_ok()
+}
+
+/// Whether an address can only be this computer. Names other than `localhost` could be anywhere.
+pub fn is_loopback(url: &str) -> bool {
+    let Ok(uri) = ureq::http::Uri::try_from(url) else {
+        return false;
+    };
+    let host = uri.host().unwrap_or_default();
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost")
+        || address
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.to_canonical().is_loopback())
+}
+
+/// Private network addresses don't count as safe: they are the same in a home and in a café, where
+/// others can read along.
+pub fn may_send_key(url: &str) -> bool {
+    url.starts_with("https://") || is_loopback(url)
+}
+
+/// Whether two addresses lead to the same server.
+pub fn is_same_server(a: &str, b: &str) -> bool {
+    let server = |url: &str| {
+        let uri = ureq::http::Uri::try_from(url).ok()?;
+        let port = uri.port_u16();
+        let default = if uri.scheme_str() == Some("https") {
+            443
+        } else {
+            80
+        };
+        Some((uri.host()?.to_lowercase(), port.unwrap_or(default)))
+    };
+    server(a).is_some() && server(a) == server(b)
 }
 
 const DEEPSEEK_URL: &str = "https://api.deepseek.com";
@@ -426,7 +470,8 @@ pub fn render(config: &Config) -> String {
 [general]
 # One of the [providers.…] below
 provider = {}
-# Providers to try, in order, when that one can't be reached. Your text is sent to them too.
+# Providers to try, in order, when that one can't be reached. Your text is sent to them too, except
+# for actions that name their own provider: those never use another one.
 fallback = {}
 # "careful" finds more errors, "fast" answers sooner. An action can set its own.
 mode = {}
@@ -455,7 +500,8 @@ dictionary = {}
     out.push_str(
         r#"
 # kind = "openai" works with every API that offers /chat/completions, "ollama" with local models.
-# The key is `api_key` or, without that, the environment variable named in `api_key_env`.
+# The key is `api_key` or, without that, the environment variable named in `api_key_env`. With a
+# key, the address has to start with https://, except on this computer.
 # `fast` and `careful` are extra request fields for each mode; what is allowed depends on the model.
 "#,
     );
@@ -608,10 +654,23 @@ pub fn create_private_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("Can't create the folder {}", dir.display()))
 }
 
+/// Follow a symlink, which people use to keep settings in a dotfiles folder. The file it points to
+/// doesn't have to exist yet.
+pub fn link_target(path: &Path) -> Result<PathBuf> {
+    let mut target = path.to_owned();
+    // The same limit as the kernel's
+    for _ in 0..40 {
+        match fs::read_link(&target) {
+            Ok(next) => target = target.parent().unwrap_or(Path::new("/")).join(next),
+            Err(_) => return Ok(target),
+        }
+    }
+    bail!("{} is a symlink that leads to itself", path.display())
+}
+
 /// Replace a file in one step, so a crash or full disk never leaves half of it.
 pub fn write_atomic(path: &Path, content: &[u8], mode: u32) -> Result<()> {
-    // Write through a symlink, which people use to keep settings in a dotfiles folder
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let target = link_target(path)?;
     let mut name = std::ffi::OsString::from(".");
     name.push(target.file_name().context("Not a file name")?);
     name.push(format!(".tmp-{}", std::process::id()));
