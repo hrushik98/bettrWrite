@@ -1,9 +1,11 @@
 //! Owning the clipboard, in a process of its own because X11 has no storage for it.
 
+use std::cell::Cell;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -19,10 +21,14 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Atoms, connect, create_window, next_event, server_time};
-use crate::platform::Clipboard;
+use super::{Atoms, X11, connect, create_window, next_event, server_time};
+use crate::platform::{Clipboard, Offer};
 
+// The helper's messages, one per line. The last two are followed by the requesting window.
 const READY: &str = "ready";
+const SENDING: &str = "sending";
+const FETCHED: &str = "fetched";
+
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Larger data is sent in chunks of this size.
@@ -30,12 +36,84 @@ const MAX_CHUNK: usize = 256 << 10;
 /// Give up on a requestor that stops fetching chunks.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(10);
 
-unsafe extern "C" {
-    safe fn setsid() -> i32;
+/// After an app fetched the text, wait this long for it to ask for another format.
+const MORE_FORMATS_TIMEOUT: Duration = Duration::from_millis(150);
+
+pub(super) struct TextOffer {
+    x11: X11,
+    window: Option<Window>,
+    messages: Receiver<Message>,
+    last_paste: Arc<Mutex<Option<Instant>>>,
+    fetched: Cell<bool>,
+}
+
+impl TextOffer {
+    pub(super) fn start(
+        content: &Clipboard,
+        display: Option<&str>,
+        window: Option<Window>,
+        last_paste: Arc<Mutex<Option<Instant>>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            x11: X11::connect(display)?,
+            window,
+            messages: spawn(content, display)?,
+            last_paste,
+            fetched: Cell::new(false),
+        })
+    }
+
+    /// Clipboard managers fetch every copy, so not everyone who asks is the app.
+    fn is_wanted(&self, requestor: Window) -> Result<bool> {
+        match self.window {
+            Some(window) => self.x11.same_app(requestor, window),
+            None => self.x11.has_app_window(requestor),
+        }
+    }
+}
+
+impl Offer for TextOffer {
+    fn was_fetched(&self, timeout: Duration) -> Result<bool> {
+        let mut deadline = Instant::now() + timeout;
+        // Some apps look at everything that is copied. That isn't the paste yet.
+        let pasted_at = *self.last_paste.lock().unwrap();
+        let mut fetched = self.fetched.get();
+        while !fetched {
+            let left = deadline.saturating_duration_since(Instant::now());
+            // It also ends if something else was copied, so nobody can fetch our text any more
+            let Ok((at, message)) = self.messages.recv_timeout(left) else {
+                return Ok(false);
+            };
+            if pasted_at.is_none_or(|pasted_at| at >= pasted_at)
+                && let Some((what, requestor)) = parse_message(&message)
+                && self.is_wanted(requestor)?
+            {
+                fetched = what == FETCHED;
+                // It asked in time, so let it finish
+                deadline = deadline.max(Instant::now() + TRANSFER_TIMEOUT);
+            }
+        }
+        if !self.fetched.replace(true) {
+            let deadline = Instant::now() + 4 * MORE_FORMATS_TIMEOUT;
+            while Instant::now() < deadline
+                && self.messages.recv_timeout(MORE_FORMATS_TIMEOUT).is_ok()
+            {}
+        }
+        Ok(true)
+    }
+}
+
+/// A line from the helper, and when it came.
+type Message = (Instant, String);
+
+fn parse_message(message: &str) -> Option<(&str, Window)> {
+    let (what, requestor) = message.split_once(' ')?;
+    Some((what, requestor.parse().ok()?))
 }
 
 /// Hand the content to a `serve-clipboard` process, and return once it owns the clipboard.
-pub(super) fn spawn(content: &Clipboard, display: Option<&str>) -> Result<()> {
+/// Returns its further messages.
+pub(super) fn spawn(content: &Clipboard, display: Option<&str>) -> Result<Receiver<Message>> {
     let mut command = Command::new(program()?);
     command
         .arg("serve-clipboard")
@@ -53,26 +131,28 @@ pub(super) fn spawn(content: &Clipboard, display: Option<&str>) -> Result<()> {
 
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let mut line = String::new();
-        let _ = BufReader::new(stdout).read_line(&mut line);
-        let _ = sender.send(line);
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if sender.send((Instant::now(), line)).is_err() {
+                break;
+            }
+        }
     });
     // If this fails, the child has died and says why on stderr
     let _ = serde_json::to_writer(&mut stdin, content);
     let _ = stdin.flush();
     drop(stdin);
 
-    let line = receiver.recv_timeout(READY_TIMEOUT);
-    if line.as_deref().map(str::trim) == Ok(READY) {
+    let first = receiver.recv_timeout(READY_TIMEOUT);
+    if first.as_ref().is_ok_and(|(_, line)| line == READY) {
         // Reap it when it exits, in case this process is still around by then
         thread::spawn(move || child.wait());
-        return Ok(());
+        return Ok(receiver);
     }
     let _ = child.kill();
     let mut error = String::new();
     let _ = stderr.read_to_string(&mut error);
     let _ = child.wait();
-    if line.is_err() {
+    if first == Err(RecvTimeoutError::Timeout) {
         bail!("the clipboard process didn't start in time");
     }
     bail!("the clipboard process failed: {}", error.trim())
@@ -93,7 +173,7 @@ fn program() -> std::io::Result<PathBuf> {
 
 pub(super) fn serve() -> Result<()> {
     // Leave the terminal, so closing it doesn't kill us. Fails harmlessly if run by hand.
-    setsid();
+    let _ = rustix::process::setsid();
     // `serde_json::from_reader` takes twice as long, which counts for large images
     let mut json = Vec::new();
     std::io::stdin().read_to_end(&mut json)?;
@@ -129,6 +209,8 @@ struct Owner {
     items: Vec<Item>,
     chunk_size: usize,
     transfers: Vec<Transfer>,
+    /// To be told to the parent once the requests so far are sent
+    messages: Vec<(&'static str, Window)>,
 }
 
 impl Owner {
@@ -170,6 +252,7 @@ impl Owner {
             items,
             chunk_size,
             transfers: Vec::new(),
+            messages: Vec::new(),
         })
     }
 
@@ -198,6 +281,15 @@ impl Owner {
             }
             self.transfers
                 .retain(|transfer| transfer.last_progress.elapsed() < TRANSFER_TIMEOUT);
+            if !self.messages.is_empty() {
+                self.conn.flush()?;
+                let mut stdout = std::io::stdout();
+                for (what, requestor) in self.messages.drain(..) {
+                    // The parent may be gone or not interested
+                    let _ = writeln!(stdout, "{what} {requestor}");
+                }
+                let _ = stdout.flush();
+            }
         }
         // Exiting before the X server got the last chunk would cut it off
         let _ = self.conn.sync();
@@ -291,6 +383,7 @@ impl Owner {
         if item.data.len() <= self.chunk_size {
             self.conn
                 .change_property8(replace, requestor, property, item.type_, &item.data)?;
+            self.messages.push((FETCHED, requestor));
             return Ok(true);
         }
 
@@ -309,6 +402,7 @@ impl Owner {
             offset: 0,
             last_progress: Instant::now(),
         });
+        self.messages.push((SENDING, requestor));
         Ok(true)
     }
 
@@ -335,6 +429,10 @@ impl Owner {
             .change_property8(PropMode::REPLACE, window, property, item.type_, chunk)?;
         transfer.offset += chunk.len();
         transfer.last_progress = Instant::now();
+        self.messages.push(match chunk {
+            [] => (FETCHED, window),
+            _ => (SENDING, window),
+        });
         if chunk.is_empty() {
             self.transfers.remove(index);
             if !self.transfers.iter().any(|other| other.requestor == window) {

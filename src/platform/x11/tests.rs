@@ -186,6 +186,27 @@ impl Desktop {
         window.unwrap()
     }
 
+    /// Start `tests/gtk_app.py` and wait until it has the focus.
+    fn open_app(&mut self, title: &str, text: &str, stall: &str) -> Window {
+        let mut command = self.command("python3");
+        command.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/gtk_app.py"));
+        self.start_client(command.args([title, text, stall]));
+        let x11 = self.x11();
+        let mut window = None;
+        wait_for("the GTK app", || {
+            window = x11.active_window().unwrap().filter(|w| w.class == title);
+            window.is_some()
+        });
+        thread::sleep(Duration::from_millis(500));
+        window.unwrap()
+    }
+
+    /// Click into the upper or lower field of the GTK app, or scroll there.
+    fn click(&self, window: &Window, y: &str, button: &str) {
+        self.xdotool(&["mousemove", "--window", &window.id, "50", y]);
+        self.xdotool(&["click", button]);
+    }
+
     /// The text in the focused editor, by copying it. Leaves everything selected.
     fn editor_text(&self) -> String {
         let marker = "nothing was copied";
@@ -230,6 +251,28 @@ impl Drop for Desktop {
             let _ = client.wait();
         }
     }
+}
+
+fn has_gtk() -> bool {
+    let check = "import gi; gi.require_version('Gtk', '3.0')";
+    let status = Command::new("python3").args(["-c", check]).status();
+    let found = status.is_ok_and(|status| status.success());
+    if !found {
+        eprintln!("skipped: no GTK 3 for Python");
+    }
+    found
+}
+
+/// A desktop with a window manager, and with what `open_app` needs.
+macro_rules! gtk_desktop {
+    () => {{
+        let mut desktop = desktop!("dbus-run-session", "xfwm4", "python3", "xdotool", "xclip");
+        if !has_gtk() {
+            return;
+        }
+        desktop.start_window_manager();
+        desktop
+    }};
 }
 
 macro_rules! desktop {
@@ -886,12 +929,13 @@ fn reports_unavailable_hotkeys_and_keeps_the_others() {
         "ctrl+я",
     ];
     let listener = Listener::start(&desktop, &keys);
-    let problems: Vec<_> = listener.problems.try_iter().collect();
+    let problems: Vec<_> = listener.problems.iter().take(4).collect();
     let expected = [
-        ("ctrl+alt+e", "another program already uses it"),
         ("Alt+Control+S", "already used for `run ctrl+alt+s`"),
         ("ctrl+banana", "unknown key `banana`"),
         ("ctrl+я", "the current keyboard layout has no such key"),
+        // It got some time to become free
+        ("ctrl+alt+e", "another program already uses it"),
     ];
     assert_eq!(
         problems,
@@ -899,6 +943,89 @@ fn reports_unavailable_hotkeys_and_keeps_the_others() {
     );
     desktop.xdotool(&["key", "ctrl+alt+e", "ctrl+alt+s"]);
     assert_eq!(listener.pressed(), ["ctrl+alt+s"]);
+}
+
+#[test]
+fn waits_for_another_program_to_release_a_hotkey() {
+    let desktop = desktop!("xdotool");
+    let take_e = || {
+        let (conn, root) = connect(Some(&desktop.display)).unwrap();
+        let (e, _) = keyboard::Keyboard::load(&conn)
+            .unwrap()
+            .find('e'.into())
+            .unwrap();
+        conn.grab_key(
+            false,
+            root,
+            ModMask::ANY,
+            e,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        conn
+    };
+
+    let other = take_e();
+    let listener = Listener::start(&desktop, &["ctrl+alt+e", "ctrl+alt+s"]);
+    // The free one works already
+    desktop.xdotool(&["key", "ctrl+alt+e", "ctrl+alt+s"]);
+    assert_eq!(listener.pressed(), ["ctrl+alt+s"]);
+    drop(other);
+    thread::sleep(Duration::from_millis(500));
+    desktop.xdotool(&["key", "ctrl+alt+e"]);
+    assert_eq!(listener.pressed(), ["ctrl+alt+e"]);
+    thread::sleep(Duration::from_secs(2));
+    assert_eq!(listener.problems.try_iter().count(), 0);
+}
+
+#[test]
+fn checking_hotkeys_is_patient_too() {
+    let desktop = desktop!();
+    let (conn, root) = connect(Some(&desktop.display)).unwrap();
+    let keyboard = keyboard::Keyboard::load(&conn).unwrap();
+    let take = |letter: char| {
+        let (key, _) = keyboard.find(letter.into()).unwrap();
+        conn.grab_key(
+            false,
+            root,
+            ModMask::ANY,
+            key,
+            GrabMode::ASYNC,
+            GrabMode::ASYNC,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        key
+    };
+    let e = take('e');
+    take('s');
+    let hotkeys = ["ctrl+alt+e", "ctrl+alt+s", "ctrl+alt+x"].map(|keys| Hotkey {
+        keys: keys.into(),
+        command: Vec::new(),
+    });
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            thread::sleep(Duration::from_millis(700));
+            conn.ungrab_key(e, root, ModMask::ANY)
+                .unwrap()
+                .check()
+                .unwrap();
+        });
+        let problems = hotkeys::check(Some(&desktop.display), &hotkeys).unwrap();
+        let taken = "another program already uses it";
+        assert_eq!(problems, [("ctrl+alt+s".to_owned(), taken.to_owned())]);
+    });
+    // They are free for the daemon now
+    let start = Instant::now();
+    assert_eq!(
+        hotkeys::check(Some(&desktop.display), &hotkeys[2..]).unwrap(),
+        []
+    );
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 #[test]
@@ -1042,50 +1169,342 @@ fn presses_the_right_keys() {
             &(true, left, 1)
         ]
     );
+    let keys = record_keys(&desktop, |x11| x11.deselect().unwrap());
+    assert_eq!(keys, [(true, 0xff53, 0), (false, 0xff53, 0)]);
 }
 
 #[test]
-fn pasting_waits_until_the_hotkey_is_released() {
+fn waits_until_all_keys_are_released() {
     let desktop = desktop!("xdotool");
-    // The modifiers first, then the key itself
-    let keys = record_keys(&desktop, |x11| {
-        desktop.xdotool(&["keydown", "ctrl", "keydown", "alt", "keydown", "e"]);
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                desktop.xdotool(&["sleep", "0.4", "keyup", "ctrl", "keyup", "alt"]);
-                desktop.xdotool(&["sleep", "0.4", "keyup", "e"]);
-            });
-            let start = Instant::now();
-            x11.paste(PasteKeys::Normal).unwrap();
-            assert!(start.elapsed() > Duration::from_millis(700));
-        });
-    });
-    let v = u32::from('v');
-    let v_presses: Vec<_> = keys.iter().filter(|key| key.0 && key.1 == v).collect();
-    assert_eq!(v_presses, [&(true, v, 4)]);
+    let x11 = desktop.x11();
+    x11.wait_for_keys().unwrap();
 
-    let keys = record_keys(&desktop, |x11| {
-        desktop.xdotool(&["keydown", "super"]);
+    // The modifiers first, then the hotkey's own key
+    desktop.xdotool(&["keydown", "ctrl", "keydown", "alt", "keydown", "e"]);
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            desktop.xdotool(&["sleep", "0.4", "keyup", "ctrl", "keyup", "alt"]);
+            desktop.xdotool(&["sleep", "0.4", "keyup", "e"]);
+        });
         let start = Instant::now();
-        let error = format!("{:#}", x11.paste(PasteKeys::Normal).unwrap_err());
-        assert!(error.contains("still being held"), "{error}");
-        let seconds = start.elapsed().as_secs_f32();
-        assert!((2.9..5.0).contains(&seconds), "{seconds}");
-        desktop.xdotool(&["keyup", "super"]);
+        x11.wait_for_keys().unwrap();
+        assert!(start.elapsed() > Duration::from_millis(700));
     });
-    assert!(keys.iter().all(|key| key.1 != v));
+
+    desktop.xdotool(&["keydown", "super"]);
+    let start = Instant::now();
+    let error = format!("{:#}", x11.wait_for_keys().unwrap_err());
+    assert!(error.contains("still being held"), "{error}");
+    let seconds = start.elapsed().as_secs_f32();
+    assert!((2.9..5.0).contains(&seconds), "{seconds}");
+    desktop.xdotool(&["keyup", "super"]);
 }
 
 #[test]
-fn finds_the_focused_window_without_a_window_manager() {
+fn a_selection_belongs_to_the_app_it_was_made_in() {
+    let mut desktop = gtk_desktop!();
+    let first = desktop.open_app("first", "text", "0");
+    desktop.xdotool(&["key", "ctrl+a"]);
+    let second = desktop.open_app("second", "other", "0");
+    let x11 = desktop.x11();
+    wait_for("the selection", || x11.selection().unwrap() == "text");
+    assert!(x11.selection_belongs_to(&first).unwrap());
+    assert!(!x11.selection_belongs_to(&second).unwrap());
+
+    // Same text, but taken over by a program without windows
+    desktop.xclip("primary", "UTF8_STRING", b"text");
+    assert!(x11.selection_belongs_to(&first).unwrap());
+    assert!(x11.selection_belongs_to(&second).unwrap());
+}
+
+#[test]
+fn a_program_can_use_several_connections() {
+    let mut desktop = gtk_desktop!();
+    let other = desktop.open_app("other", "other", "0");
+    // Connections of the test itself: one owns the selection, the other has the window
+    own_selection(&desktop, "PRIMARY", &["UTF8_STRING"], |_| {
+        Reply::Data(b"text".into())
+    });
+    let x11 = desktop.x11();
+    let window = map_window(&x11, x11.root, "Test");
+    let window = Window {
+        id: window.to_string(),
+        class: "Test".into(),
+    };
+    wait_for("the window manager", || {
+        let list = x11.atoms._NET_CLIENT_LIST;
+        let list = x11
+            .conn
+            .get_property(false, x11.root, list, AtomEnum::WINDOW, 0, 100);
+        let list = list.unwrap().reply().unwrap();
+        list.value32().unwrap().any(|w| w.to_string() == window.id)
+    });
+    assert!(x11.selection_belongs_to(&window).unwrap());
+    assert!(!x11.selection_belongs_to(&other).unwrap());
+}
+
+#[test]
+fn selecting_again_gives_a_new_id() {
+    let mut desktop = gtk_desktop!();
+    let x11 = desktop.x11();
+    assert_eq!(x11.selection_id().unwrap(), None);
+    desktop.open_app("app", "text", "0");
+    let select = || {
+        desktop.xdotool(&["key", "Right", "ctrl+a"]);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(x11.selection().unwrap(), "text");
+        x11.selection_id().unwrap().unwrap()
+    };
+    let first = select();
+    assert_eq!(x11.selection_id().unwrap().unwrap(), first);
+    assert_ne!(select(), first);
+
+    // It has no timestamps
+    desktop.xclip("primary", "UTF8_STRING", b"text");
+    assert_eq!(x11.selection_id().unwrap(), None);
+    own_selection(&desktop, "PRIMARY", &["TIMESTAMP"], |_| Reply::Never);
+    let start = Instant::now();
+    assert_eq!(x11.selection_id().unwrap(), None);
+    assert!(start.elapsed() < Duration::from_millis(1500));
+}
+
+/// Watch the input during `action`.
+fn touched(x11: &X11, action: impl FnOnce()) -> bool {
+    let hotkeys = [Hotkey {
+        keys: "ctrl+alt+e".into(),
+        command: Vec::new(),
+    }];
+    let watch = x11.watch_input(&hotkeys).unwrap();
+    action();
+    watch.touched().unwrap()
+}
+
+#[test]
+fn notices_input_that_can_change_the_selection() {
+    let mut desktop = gtk_desktop!();
+    let listener = Listener::start(&desktop, &["ctrl+alt+e"]);
+    let app = desktop.open_app("app", "text", "0");
+    let x11 = desktop.x11();
+    let key = |keys: &'static str| || desktop.xdotool(&["key", keys]);
+
+    assert!(!touched(&x11, || {}));
+    assert!(touched(&x11, key("x")));
+    assert!(touched(&x11, key("Left")));
+    assert!(touched(&x11, key("alt+Tab")));
+    assert!(touched(&x11, key("ctrl+e")));
+    assert!(touched(&x11, || desktop.click(&app, "300", "1")));
+    assert!(touched(&x11, || desktop.click(&app, "300", "2")));
+
+    for button in ["4", "5", "6", "7"] {
+        assert!(!touched(&x11, || desktop.click(&app, "50", button)));
+    }
+    assert!(!touched(&x11, key("shift")));
+    assert!(!touched(&x11, key("Num_Lock")));
+    // Our own hotkey, now with Num Lock on. It reaches the listener, not the app.
+    listener.pressed();
+    assert!(!touched(&x11, key("ctrl+alt+e")));
+    assert_eq!(listener.pressed(), ["ctrl+alt+e"]);
+
+    // Input doesn't go to the app while something has the keyboard, but may do anything
+    let (conn, root) = connect(Some(&desktop.display)).unwrap();
+    conn.grab_keyboard(false, root, CURRENT_TIME, GrabMode::ASYNC, GrabMode::ASYNC)
+        .unwrap()
+        .reply()
+        .unwrap();
+    assert!(touched(&x11, key("x")));
+}
+
+#[test]
+fn keys_held_before_the_watch_began_do_not_count() {
+    let mut desktop = gtk_desktop!();
+    desktop.open_app("app", "", "0");
+    let x11 = desktop.x11();
+    desktop.xdotool(&["keydown", "a"]);
+    assert!(!touched(&x11, || thread::sleep(Duration::from_millis(
+        1200
+    ))));
+    assert!(!touched(&x11, || desktop.xdotool(&["keyup", "a"])));
+    assert!(touched(&x11, || desktop.xdotool(&["key", "a"])));
+    assert!(
+        desktop.editor_text().len() > 5,
+        "the X server didn't repeat"
+    );
+}
+
+#[test]
+fn input_into_our_own_windows_does_not_count() {
+    let mut desktop = gtk_desktop!();
+    let app = desktop.open_app("app", "text", "0");
+    let x11 = desktop.x11();
+    let watch = x11.watch_input(&[]).unwrap();
+    let ours = desktop.open_app("bettrwrite", "menu", "0");
+    desktop.xdotool(&["key", "x"]);
+    desktop.click(&ours, "50", "1");
+    assert!(!watch.touched().unwrap());
+    // Also in a watch that starts while it is open
+    assert!(!touched(&x11, || desktop.xdotool(&["key", "x"])));
+    // The key that closes it, although it is gone by the time we ask
+    desktop.xdotool(&["key", "Escape"]);
+    wait_for("the app", || {
+        x11.active_window().unwrap() == Some(app.clone())
+    });
+    assert!(!watch.touched().unwrap());
+    desktop.xdotool(&["key", "x"]);
+    assert!(watch.touched().unwrap());
+}
+
+#[test]
+fn a_key_that_closes_our_window_does_not_count() {
+    let mut desktop = gtk_desktop!();
+    desktop.open_app("app", "text", "0");
+    let x11 = desktop.x11();
+    let ours = map_window(&x11, x11.root, "bettrwrite");
+    let is_active = || x11.active_window_id().unwrap() == Some(ours);
+    wait_for("our window", is_active);
+    let watch = desktop.x11().watch_input(&[]).unwrap();
+    // Nobody else can ask the X server anything until the window is gone
+    x11.conn.grab_server().unwrap();
+    tap(&x11, &['x'.into()]);
+    x11.conn.destroy_window(ours).unwrap();
+    x11.conn.ungrab_server().unwrap().check().unwrap();
+    assert!(!watch.touched().unwrap());
+}
+
+#[test]
+fn tells_our_windows_apart_without_a_window_manager() {
+    let desktop = desktop!("xdotool");
+    let x11 = desktop.x11();
+    let ours = map_window(&x11, x11.root, "bettrwrite");
+    let focus = |window: u32| {
+        x11.conn
+            .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+    };
+    focus(ours);
+    assert!(!touched(&x11, || desktop.xdotool(&["key", "x"])));
+    desktop.xdotool(&["mousemove", "5", "5"]);
+    assert!(!touched(&x11, || desktop.xdotool(&["click", "1"])));
+    let other = map_window(&x11, x11.root, "Other");
+    focus(other);
+    assert!(touched(&x11, || desktop.xdotool(&["key", "x"])));
+    assert!(touched(&x11, || desktop.xdotool(&["click", "1"])));
+}
+
+#[test]
+fn misses_no_press_right_before_the_question() {
     let desktop = desktop!();
     let x11 = desktop.x11();
-    assert_eq!(x11.active_window().unwrap(), None);
+    let other = desktop.x11();
+    for _ in 0..200 {
+        let watch = x11.watch_input(&[]).unwrap();
+        assert!(!watch.touched().unwrap());
+        tap(&other, &['x'.into()]);
+        assert!(watch.touched().unwrap());
+    }
+}
 
-    let conn = &x11.conn;
-    let map_window = |parent| {
-        let window = conn.generate_id().unwrap();
-        conn.create_window(
+#[test]
+fn keys_we_press_ourselves_do_not_count() {
+    let desktop = desktop!("xdotool");
+    let x11 = desktop.x11();
+    let watch = x11.watch_input(&[]).unwrap();
+    x11.select_back(3).unwrap();
+    x11.deselect().unwrap();
+    x11.paste(PasteKeys::Normal).unwrap();
+    assert!(!watch.touched().unwrap());
+    desktop.xdotool(&["key", "x"]);
+    assert!(watch.touched().unwrap());
+    assert!(touched(&x11, || desktop.x11().deselect().unwrap()));
+}
+
+const LONG: Duration = Duration::from_secs(10);
+
+#[test]
+fn tells_when_a_slow_app_has_fetched_the_text() {
+    let mut desktop = gtk_desktop!();
+    let app = desktop.open_app("app", "", "1.5");
+    let x11 = desktop.x11();
+    // More than fits into one message
+    let text = "naïve text\n".repeat(60_000);
+    let offer = x11.offer_text(&text, Some(&app)).unwrap();
+    // As a clipboard manager would
+    desktop.output("xclip", &["-o", "-selection", "clipboard"]);
+    let start = Instant::now();
+    x11.paste(PasteKeys::Normal).unwrap();
+    assert!(offer.was_fetched(LONG).unwrap());
+    assert!(start.elapsed() > Duration::from_millis(1400));
+    x11.set_clipboard_text("what was there before").unwrap();
+    // Again, without waiting
+    assert!(offer.was_fetched(Duration::ZERO).unwrap());
+    thread::sleep(Duration::from_millis(1000));
+    desktop.xdotool(&["key", "ctrl+a"]);
+    wait_for("the pasted text", || x11.selection().unwrap() == text);
+}
+
+#[test]
+fn only_the_app_counts_as_fetching_the_text() {
+    let mut desktop = gtk_desktop!();
+    let other = desktop.open_app("other", "", "0");
+    let app = desktop.open_app("app", "", "0");
+    let x11 = desktop.x11();
+    let second = Duration::from_secs(1);
+    let offer = x11.offer_text("text", Some(&app)).unwrap();
+    let offer_to_any = x11.offer_text("text", None).unwrap();
+    // The second offer replaced the first, so nobody will fetch that one
+    let start = Instant::now();
+    assert!(!offer.was_fetched(LONG).unwrap());
+    assert!(start.elapsed() < second);
+
+    desktop.output("xclip", &["-o", "-selection", "clipboard"]);
+    let start = Instant::now();
+    assert!(!offer_to_any.was_fetched(second).unwrap());
+    assert!(start.elapsed() >= second);
+
+    let offer = x11.offer_text("text", Some(&app)).unwrap();
+    assert_eq!(x11.clipboard_text().unwrap().unwrap(), "text");
+    x11.activate(&other).unwrap();
+    x11.paste(PasteKeys::Normal).unwrap();
+    assert!(!offer.was_fetched(second).unwrap());
+    x11.activate(&app).unwrap();
+    x11.paste(PasteKeys::Normal).unwrap();
+    assert!(offer.was_fetched(LONG).unwrap());
+
+    let offer = x11.offer_text("text", None).unwrap();
+    x11.paste(PasteKeys::Normal).unwrap();
+    assert!(offer.was_fetched(LONG).unwrap());
+    // The text is still there when nobody listens to the helper any more
+    drop(offer);
+    for _ in 0..3 {
+        assert_eq!(x11.clipboard_text().unwrap().unwrap(), "text");
+    }
+}
+
+#[test]
+fn fetching_the_text_before_the_paste_does_not_count() {
+    let desktop = desktop!();
+    let x11 = desktop.x11();
+    // This test is the app here
+    let window = Window {
+        id: map_window(&x11, x11.root, "Test").to_string(),
+        class: "Test".into(),
+    };
+    let offer = x11.offer_text("text", Some(&window)).unwrap();
+    let fetch = || assert_eq!(x11.clipboard_text().unwrap().unwrap(), "text");
+    fetch();
+    thread::sleep(Duration::from_millis(300));
+    x11.paste(PasteKeys::Normal).unwrap();
+    assert!(!offer.was_fetched(Duration::from_millis(500)).unwrap());
+    fetch();
+    assert!(offer.was_fetched(LONG).unwrap());
+}
+
+/// Create and show a window with this class.
+fn map_window(x11: &X11, parent: u32, class: &str) -> u32 {
+    let window = x11.conn.generate_id().unwrap();
+    x11.conn
+        .create_window(
             COPY_DEPTH_FROM_PARENT,
             window,
             parent,
@@ -1099,33 +1518,53 @@ fn finds_the_focused_window_without_a_window_manager() {
             &CreateWindowAux::new(),
         )
         .unwrap();
-        conn.map_window(window).unwrap();
-        window
+    if !class.is_empty() {
+        let class = format!("instance\0{class}\0");
+        x11.conn
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                class.as_bytes(),
+            )
+            .unwrap();
+    }
+    x11.conn.map_window(window).unwrap().check().unwrap();
+    window
+}
+
+#[test]
+fn finds_the_focused_window_without_a_window_manager() {
+    let desktop = desktop!("xdotool");
+    let x11 = desktop.x11();
+    assert_eq!(x11.active_window().unwrap(), None);
+
+    let focus = |window: u32| {
+        x11.conn
+            .set_input_focus(InputFocus::PARENT, window, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
     };
-    let top = map_window(x11.root);
-    let child = map_window(top);
-    let class = b"instance\0Class\0";
-    conn.change_property8(
-        PropMode::REPLACE,
-        top,
-        AtomEnum::WM_CLASS,
-        AtomEnum::STRING,
-        class,
-    )
-    .unwrap();
-    conn.set_input_focus(InputFocus::PARENT, child, CURRENT_TIME)
-        .unwrap()
-        .check()
-        .unwrap();
+    let top = map_window(&x11, x11.root, "Class");
+    let child = map_window(&x11, top, "");
     let window = Window {
         id: top.to_string(),
         class: "Class".into(),
     };
+    focus(child);
     assert_eq!(x11.active_window().unwrap(), Some(window.clone()));
 
-    map_window(x11.root);
-    conn.set_input_focus(InputFocus::PARENT, x11.root, CURRENT_TIME)
-        .unwrap();
+    // The focus follows the pointer
+    for pointer_root in [InputFocus::POINTER_ROOT.into(), x11.root] {
+        focus(pointer_root);
+        desktop.xdotool(&["mousemove", "5", "5"]);
+        assert_eq!(x11.active_window().unwrap(), Some(window.clone()));
+        desktop.xdotool(&["mousemove", "500", "500"]);
+        assert_eq!(x11.active_window().unwrap(), None);
+    }
+
     x11.activate(&window).unwrap();
     assert_eq!(x11.active_window().unwrap(), Some(window));
 }

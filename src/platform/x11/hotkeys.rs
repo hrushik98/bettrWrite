@@ -1,17 +1,26 @@
 //! Global hotkeys.
 
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
 use anyhow::{Context, Result};
 use x11rb::connection::Connection;
 use x11rb::errors::ReplyError;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    ConnectionExt as _, GrabMode, Keycode, Keysym, Mapping, ModMask, Window,
+    ConnectionExt as _, GrabMode, KeyButMask, Keycode, Keysym, Mapping, ModMask, Window,
 };
 use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
 
-use super::connect;
 use super::keyboard::Keyboard;
+use super::{connect, next_event};
 use crate::platform::Hotkey;
+
+/// Whoever has a hotkey may be about to let go of it: setup stops xbindkeys right before it
+/// starts us.
+const RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// A parsed hotkey, independent of the keyboard layout.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -113,56 +122,37 @@ pub(super) fn listen(
     on_press: &mut dyn FnMut(&Hotkey),
 ) -> Result<()> {
     let (conn, root) = connect(display)?;
-    let mut keyboard = Keyboard::load(&conn)?;
-    let mut problems = vec![None; hotkeys.len()];
-    let mut grabs = grab_all(
-        &conn,
-        root,
-        &keyboard,
-        hotkeys,
-        &mut problems,
-        on_unavailable,
-    )?;
-
+    let mut grabs = Grabs::new(&conn, root, hotkeys)?;
+    let mut retry_until = Some(Instant::now() + RETRY_TIMEOUT);
     let mut last_release = None;
     loop {
-        match conn.wait_for_event().context("lost the X server")? {
-            Event::KeyRelease(event) => last_release = Some((event.detail, event.time)),
-            Event::KeyPress(event) => {
-                // Auto-repeat looks like the key being released and pressed at the same time
-                if last_release == Some((event.detail, event.time)) {
-                    continue;
-                }
-                let locks = keyboard
-                    .locks()
-                    .into_iter()
-                    .fold(0, |all, lock| all | u16::from(lock));
-                let modifiers = u16::from(event.state) & 0xff & !locks;
-                let grab = grabs.iter().find(|grab| {
-                    grab.key == event.detail && u16::from(grab.modifiers) == modifiers
-                });
-                if let Some(grab) = grab {
-                    on_press(&hotkeys[grab.hotkey]);
+        if let Some(deadline) = retry_until {
+            let retry = Instant::now() < deadline;
+            if !grabs.update(retry, on_unavailable)? {
+                retry_until = None;
+            }
+        }
+        let event = if retry_until.is_some() {
+            next_event(&conn, Instant::now() + RETRY_INTERVAL)
+        } else {
+            conn.wait_for_event().map(Some)
+        };
+        match event.context("lost the X server")? {
+            Some(Event::KeyRelease(event)) => last_release = Some((event.detail, event.time)),
+            // Auto-repeat looks like the key being released and pressed at the same time
+            Some(Event::KeyPress(event)) if last_release != Some((event.detail, event.time)) => {
+                if let Some(hotkey) = grabs.find(event.detail, event.state) {
+                    on_press(hotkey);
                 }
             }
-            Event::MappingNotify(event) if event.request != Mapping::POINTER => {
+            Some(Event::MappingNotify(event)) if event.request != Mapping::POINTER => {
                 // There are many of these at once when the layout changes
-                let new = Keyboard::load(&conn)?;
-                if new == keyboard {
-                    continue;
+                let keyboard = Keyboard::load(&conn)?;
+                if keyboard != grabs.keyboard {
+                    grabs.release()?;
+                    grabs.keyboard = keyboard;
+                    retry_until = Some(Instant::now() + RETRY_TIMEOUT);
                 }
-                for grab in &grabs {
-                    ungrab(&conn, root, &keyboard, grab.key, grab.modifiers)?;
-                }
-                keyboard = new;
-                grabs = grab_all(
-                    &conn,
-                    root,
-                    &keyboard,
-                    hotkeys,
-                    &mut problems,
-                    on_unavailable,
-                )?;
             }
             _ => {}
         }
@@ -172,68 +162,111 @@ pub(super) fn listen(
 /// The hotkeys that can't be used, with the reason. Only right while no daemon is running.
 pub(super) fn check(display: Option<&str>, hotkeys: &[Hotkey]) -> Result<Vec<(String, String)>> {
     let (conn, root) = connect(display)?;
-    let keyboard = Keyboard::load(&conn)?;
+    let mut grabs = Grabs::new(&conn, root, hotkeys)?;
     let mut unavailable = Vec::new();
-    let mut problems = vec![None; hotkeys.len()];
-    let grabs = grab_all(
-        &conn,
-        root,
-        &keyboard,
-        hotkeys,
-        &mut problems,
-        &mut |hotkey, reason| unavailable.push((hotkey.keys.clone(), reason.to_owned())),
-    )?;
-    for grab in &grabs {
-        ungrab(&conn, root, &keyboard, grab.key, grab.modifiers)?;
+    let deadline = Instant::now() + RETRY_TIMEOUT;
+    while grabs.update(Instant::now() < deadline, &mut |hotkey, reason| {
+        unavailable.push((hotkey.keys.clone(), reason.to_owned()));
+    })? {
+        sleep(RETRY_INTERVAL);
     }
+    grabs.release()?;
     // Wait until the server has let go of them, since a daemon is about to grab them
-    conn.get_input_focus()?.reply()?;
+    conn.sync()?;
     Ok(unavailable)
 }
 
-/// Reports each problem once, not again whenever the keyboard mapping changes.
-fn grab_all(
-    conn: &RustConnection,
+struct Grabs<'a> {
+    conn: &'a RustConnection,
     root: Window,
-    keyboard: &Keyboard,
-    hotkeys: &[Hotkey],
-    problems: &mut [Option<String>],
-    on_unavailable: &mut dyn FnMut(&Hotkey, &str),
-) -> Result<Vec<Grab>> {
-    let mut grabs: Vec<Grab> = Vec::new();
-    for (index, hotkey) in hotkeys.iter().enumerate() {
-        let problem = match resolve(keyboard, &hotkey.keys) {
-            Err(problem) => Some(problem),
-            Ok((key, modifiers)) => {
-                let same = grabs
-                    .iter()
-                    .find(|grab| grab.key == key && grab.modifiers == modifiers);
-                if let Some(same) = same {
-                    let other = &hotkeys[same.hotkey];
-                    Some(format!("already used for `{}`", other.command.join(" ")))
-                } else if grab(conn, root, keyboard, key, modifiers)? {
-                    grabs.push(Grab {
-                        key,
-                        modifiers,
-                        hotkey: index,
-                    });
-                    None
-                } else {
-                    Some("another program already uses it".into())
-                }
-            }
-        };
-        if let Some(problem) = &problem
-            && problems[index].as_ref() != Some(problem)
-        {
-            on_unavailable(hotkey, problem);
-        }
-        problems[index] = problem;
-    }
-    Ok(grabs)
+    keyboard: Keyboard,
+    hotkeys: &'a [Hotkey],
+    active: Vec<Grab>,
+    /// What was reported for each hotkey, to not repeat it whenever the keyboard mapping changes
+    problems: Vec<Option<String>>,
 }
 
-fn resolve(keyboard: &Keyboard, text: &str) -> Result<(Keycode, ModMask), String> {
+impl<'a> Grabs<'a> {
+    fn new(conn: &'a RustConnection, root: Window, hotkeys: &'a [Hotkey]) -> Result<Self> {
+        Ok(Self {
+            conn,
+            root,
+            keyboard: Keyboard::load(conn)?,
+            hotkeys,
+            active: Vec::new(),
+            problems: vec![None; hotkeys.len()],
+        })
+    }
+
+    fn find(&self, key: Keycode, state: KeyButMask) -> Option<&'a Hotkey> {
+        let locks = self.keyboard.locks().into_iter();
+        let locks = locks.fold(0, |all, lock| all | u16::from(lock));
+        let modifiers = ModMask::from(u16::from(state) & 0xff & !locks);
+        let mut grabs = self.active.iter();
+        let grab = grabs.find(|grab| (grab.key, grab.modifiers) == (key, modifiers))?;
+        Some(&self.hotkeys[grab.hotkey])
+    }
+
+    /// Grab the hotkeys that aren't yet, and report the ones that can't be. With `retry`, those
+    /// that another program has are not reported, and the result is true if there are any.
+    fn update(
+        &mut self,
+        retry: bool,
+        on_unavailable: &mut dyn FnMut(&Hotkey, &str),
+    ) -> Result<bool> {
+        let mut any_taken = false;
+        for (index, hotkey) in self.hotkeys.iter().enumerate() {
+            if self.active.iter().any(|grab| grab.hotkey == index) {
+                continue;
+            }
+            let problem = match resolve(&self.keyboard, &hotkey.keys) {
+                Err(problem) => Some(problem),
+                Ok((key, modifiers)) => {
+                    let mut grabs = self.active.iter();
+                    let same = grabs.find(|grab| (grab.key, grab.modifiers) == (key, modifiers));
+                    if let Some(same) = same {
+                        let other = &self.hotkeys[same.hotkey];
+                        Some(format!("already used for `{}`", other.command.join(" ")))
+                    } else if grab(self.conn, self.root, &self.keyboard, key, modifiers)? {
+                        self.active.push(Grab {
+                            key,
+                            modifiers,
+                            hotkey: index,
+                        });
+                        None
+                    } else if retry {
+                        any_taken = true;
+                        continue;
+                    } else {
+                        Some("another program already uses it".into())
+                    }
+                }
+            };
+            if let Some(problem) = &problem
+                && self.problems[index].as_ref() != Some(problem)
+            {
+                on_unavailable(hotkey, problem);
+            }
+            self.problems[index] = problem;
+        }
+        Ok(any_taken)
+    }
+
+    fn release(&mut self) -> Result<()> {
+        for grab in self.active.drain(..) {
+            ungrab(
+                self.conn,
+                self.root,
+                &self.keyboard,
+                grab.key,
+                grab.modifiers,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn resolve(keyboard: &Keyboard, text: &str) -> Result<(Keycode, ModMask), String> {
     let keys = parse(text)?;
     let (key, needs_shift) = keyboard
         .find(keys.keysym)
