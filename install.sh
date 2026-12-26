@@ -174,7 +174,7 @@ echo -e "\n${YELLOW}Configure Initial Shortcut${NC}"
 
 default_shortcut_id="grammar_correct"
 default_keys="control + e"
-default_prompt="You are a helpful assistant that corrects grammar and spelling errors in the provided text without changing its meaning or tone. Only fix errors - don't rewrite the text. Output ONLY the corrected text."
+default_prompt="You are a helpful assistant that corrects grammar and spelling errors in the provided text without changing its meaning or tone. Only fix errors - don't rewrite the text. Keep line breaks and indentation exactly as they are. Output ONLY the corrected text."
 default_backend=""
 default_model=""
 

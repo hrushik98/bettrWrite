@@ -48,19 +48,68 @@ log_error() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] [$SHORTCUT_ID] $1" >> "$LOG_FILE"
 }
 
+# Show a notification, replacing this run's previous one where notify-send supports it
+notification_id=""
+show_notification() {
+    local new_id
+    if new_id=$(notify-send -p ${notification_id:+-r "$notification_id"} "$1" "$2" --icon="$3" 2>/dev/null); then
+        notification_id="$new_id"
+    else
+        notify-send "$1" "$2" --icon="$3"
+    fi
+}
+
 notify() {
-    notify-send "bettrWrite ($SHORTCUT_ID)" "$1" --icon=dialog-information
+    show_notification "bettrWrite ($SHORTCUT_ID)" "$1" dialog-information
 }
 
 notify_error() {
     log_error "$1"
-    notify-send "bettrWrite Error ($SHORTCUT_ID)" "$1" --icon=dialog-error
+    show_notification "bettrWrite Error ($SHORTCUT_ID)" "$1" dialog-error
+}
+
+read_selection() {
+    xclip -o -selection primary 2>/dev/null
+}
+
+active_window() {
+    xdotool getactivewindow 2>/dev/null
+}
+
+# Save the clipboard to $saved_clipboard. xclip can only offer one format at a time,
+# so keep the most useful one: copied files, then an image, then plain text.
+clipboard_type=""
+save_clipboard() {
+    local available type
+    available=$(timeout 2 xclip -o -selection clipboard -t TARGETS 2>/dev/null)
+    for type in x-special/gnome-copied-files image/png UTF8_STRING; do
+        if grep -qxF "$type" <<< "$available"; then
+            timeout 5 xclip -o -selection clipboard -t "$type" > "$saved_clipboard" 2>/dev/null && clipboard_type="$type"
+            return
+        fi
+    done
+}
+
+# Put the saved clipboard back, unless something new was copied in the meantime
+restore_clipboard() {
+    [ -n "$clipboard_type" ] || return
+    [ "$(timeout 2 xclip -o -selection clipboard 2>/dev/null; printf x)" == "${corrected_text}x" ] || return
+    xclip -selection clipboard -t "$clipboard_type" -i "$saved_clipboard" > /dev/null 2>&1
 }
 
 # --- Main Logic ---
 
 # Get selected text
-selected_text=$(xclip -o -selection primary)
+# The extra "x" stops $(...) from dropping trailing newlines
+target_window=$(active_window)
+raw_selection=$(read_selection; printf x)
+raw_selection="${raw_selection%x}"
+
+# Send the text without its surrounding whitespace, which is added back afterwards
+leading_space="${raw_selection%%[![:space:]]*}"
+selected_text="${raw_selection#"$leading_space"}"
+trailing_space="${selected_text##*[![:space:]]}"
+selected_text="${selected_text%"$trailing_space"}"
 
 # Check if text was selected
 if [ -z "$selected_text" ]; then
@@ -68,9 +117,9 @@ if [ -z "$selected_text" ]; then
     exit 1
 fi
 
-# Prepare text for JSON (more robust escaping needed for complex content)
-# Basic escaping for quotes and newlines - might need improvement
-json_escaped_text=$(echo "$selected_text" | sed 's/\\/\\\\/g' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+notify "Working on it..."
+
+# The API calls below pass text through jq --arg, which does the JSON escaping
 
 corrected_text=""
 error_message=""
@@ -87,7 +136,7 @@ if [ "$backend" == "openai" ]; then
     # Prepare JSON payload
     # Combine system prompt and user text in messages array
     # Merge options from config
-    payload=$(jq -n --arg sys_prompt "$system_prompt" --arg user_text "$json_escaped_text" --arg model "$model" --argjson options "$openai_options" \
+    payload=$(jq -n --arg sys_prompt "$system_prompt" --arg user_text "$selected_text" --arg model "$model" --argjson options "$openai_options" \
      '{ model: $model, messages: [ {role: "system", content: $sys_prompt}, {role: "user", content: $user_text} ] } + $options' )
 
     response=$(curl -s https://api.openai.com/v1/chat/completions \
@@ -116,7 +165,6 @@ elif [ "$backend" == "deepseek" ]; then
         exit 1
     fi
 
-    # jq --arg does the JSON escaping, so the raw selection is passed here
     payload=$(jq -n --arg sys_prompt "$system_prompt" --arg user_text "$selected_text" --arg model "$model" --argjson options "$deepseek_options" \
      '{ model: $model, messages: [ {role: "system", content: $sys_prompt}, {role: "user", content: $user_text} ] } + $options' )
 
@@ -142,10 +190,9 @@ elif [ "$backend" == "ollama" ]; then
     ollama_api_url="$ollama_base_url/api/generate"
 
     # Prepare JSON payload (embedding system prompt within the user prompt for /api/generate)
-    full_prompt="${system_prompt}\n\nText to process:\n${selected_text}"
-    json_escaped_full_prompt=$(echo "$full_prompt" | sed 's/\\/\\\\/g' | sed 's/"/\\"/g' | sed ':a;N;$!ba;s/\n/\\n/g')
+    full_prompt="${system_prompt}"$'\n\nText to process:\n'"${selected_text}"
 
-    payload=$(jq -n --arg model "$model" --arg prompt "$json_escaped_full_prompt" --argjson options "$ollama_options" \
+    payload=$(jq -n --arg model "$model" --arg prompt "$full_prompt" --argjson options "$ollama_options" \
      '{ model: $model, prompt: $prompt, options: $options, stream: false }' )
 
     response=$(curl -s "$ollama_api_url" -d "$payload")
@@ -177,18 +224,33 @@ if [ -z "$corrected_text" ]; then
     exit 1
 fi
 
-# Trim leading/trailing whitespace/newlines that models sometimes add
-corrected_text=$(echo "$corrected_text" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+# Models often add or drop whitespace around their reply. Trim that, then put back
+# the whitespace the selection had. Indentation inside the text is left alone.
+corrected_text="${corrected_text#"${corrected_text%%[![:space:]]*}"}"
+corrected_text="${corrected_text%"${corrected_text##*[![:space:]]}"}"
+corrected_text="${leading_space}${corrected_text}${trailing_space}"
 
-# Copy corrected text to clipboard (secondary buffer)
-echo -n "$corrected_text" | xclip -selection clipboard
+# If the user moved to another window or selected something else while waiting,
+# pasting would overwrite the wrong text. Leave the result on the clipboard instead.
+if [ "$(active_window)" != "$target_window" ] || [ "$(read_selection; printf x)" != "${raw_selection}x" ]; then
+    printf '%s' "$corrected_text" | xclip -selection clipboard > /dev/null 2>&1
+    notify "Window or selection changed, so nothing was replaced. The result is on your clipboard."
+    exit 0
+fi
 
-# Simulate keyboard to paste the corrected text (delete selected text and paste from clipboard)
-# Add a small delay to ensure clipboard is ready and focus is correct
-sleep 0.1
-xdotool key Delete
+# Paste through the clipboard, then restore what the user had copied
+saved_clipboard=$(mktemp) || { notify_error "Could not create a temporary file."; exit 1; }
+trap 'rm -f "$saved_clipboard"' EXIT
+save_clipboard
+printf '%s' "$corrected_text" | xclip -selection clipboard > /dev/null 2>&1
+
+# Pasting replaces the selection, so there is no need to delete it first
 sleep 0.1
 xdotool key ctrl+v
+
+# Apps read the clipboard shortly after the key press, so wait before restoring it
+sleep 1
+restore_clipboard
 
 notify "Text processed and replaced"
 

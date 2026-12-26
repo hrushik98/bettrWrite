@@ -51,6 +51,8 @@ Ideal for grammar correction, summarization, translation, code explanation, and 
 3.  Wait a moment for the AI model to process the text.
 4.  The selected text will be automatically replaced with the processed version.
 
+If you switch windows or select something else while waiting, nothing is replaced and the result is left on your clipboard. Otherwise your clipboard is restored after the paste: copied files, images and plain text are kept, but rich text comes back as plain text.
+
 ## Configuration: Adding Custom Shortcuts & Prompts
 
 You can define your own text processing actions by editing two files:
