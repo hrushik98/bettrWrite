@@ -1,55 +1,304 @@
-use anyhow::{Result, bail};
+mod hotkeys;
+mod keyboard;
+mod selection;
+mod serve;
+#[cfg(test)]
+mod tests;
 
-use super::{Clipboard, PasteKeys, Platform, Window};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
 
-pub struct X11;
+use anyhow::{Context, Result, bail};
+use x11rb::connection::Connection;
+use x11rb::errors::ConnectionError;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::{
+    self, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, InputFocus, PropMode, StackMode, Timestamp, WindowClass,
+};
+use x11rb::rust_connection::RustConnection;
+use x11rb::wrapper::ConnectionExt as _;
+use x11rb::{COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, CURRENT_TIME, NONE};
+
+use super::{Clipboard, ClipboardItem, Hotkey, PasteKeys, Platform, Window};
+
+x11rb::atom_manager! {
+    Atoms: AtomsCookie {
+        CLIPBOARD,
+        TARGETS,
+        MULTIPLE,
+        TIMESTAMP,
+        INCR,
+        TEXT,
+        UTF8_STRING,
+        BETTRWRITE_DATA,
+        _NET_ACTIVE_WINDOW,
+        _NET_SUPPORTING_WM_CHECK,
+    }
+}
+
+pub struct X11 {
+    conn: RustConnection,
+    root: xproto::Window,
+    atoms: Atoms,
+    /// Only set by tests, `None` means `$DISPLAY`
+    display: Option<String>,
+}
 
 impl X11 {
     pub fn new() -> Result<Self> {
-        bail!("not implemented")
+        Self::connect(None)
+    }
+
+    fn connect(display: Option<&str>) -> Result<Self> {
+        let (conn, root) = connect(display)?;
+        let atoms = Atoms::new(&conn)?.reply()?;
+        Ok(Self {
+            conn,
+            root,
+            atoms,
+            display: display.map(str::to_owned),
+        })
+    }
+
+    fn window_property(&self, window: xproto::Window, property: u32) -> Result<Option<u32>> {
+        let reply = self
+            .conn
+            .get_property(false, window, property, AtomEnum::WINDOW, 0, 1)?
+            .reply()?;
+        Ok(reply.value32().and_then(|mut values| values.next()))
+    }
+
+    /// The window manager's idea of the active window (0 if none), or `None` if there is no
+    /// window manager or it lacks EWMH.
+    fn ewmh_active_window(&self) -> Result<Option<xproto::Window>> {
+        // The property on the root window can be left over from a window manager that is gone
+        let check = self.atoms._NET_SUPPORTING_WM_CHECK;
+        let Some(wm) = self.window_property(self.root, check)? else {
+            return Ok(None);
+        };
+        if !matches!(self.window_property(wm, check), Ok(Some(own)) if own == wm) {
+            return Ok(None);
+        }
+        self.window_property(self.root, self.atoms._NET_ACTIVE_WINDOW)
+    }
+
+    /// The application window that has the keyboard focus, which itself may be on a child.
+    fn focused_window(&self) -> Result<Option<xproto::Window>> {
+        let mut window = self.conn.get_input_focus()?.reply()?.focus;
+        if window == NONE || window == u32::from(InputFocus::POINTER_ROOT) || window == self.root {
+            return Ok(None);
+        }
+        loop {
+            let class = self.conn.get_property(
+                false,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                0,
+                1,
+            )?;
+            let parent = self.conn.query_tree(window)?.reply()?.parent;
+            if class.reply()?.type_ != NONE || parent == self.root || parent == NONE {
+                return Ok(Some(window));
+            }
+            window = parent;
+        }
+    }
+
+    fn active_window_id(&self) -> Result<Option<xproto::Window>> {
+        match self.ewmh_active_window()? {
+            Some(window) => Ok(Some(window).filter(|&window| window != NONE)),
+            None => self.focused_window(),
+        }
+    }
+
+    fn window_class(&self, window: xproto::Window) -> Result<String> {
+        let reply = self
+            .conn
+            .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 1024)?
+            .reply()?;
+        // "instance\0class\0"
+        let class = reply.value.split(|&byte| byte == 0).nth(1);
+        Ok(selection::from_latin1(class.unwrap_or_default()))
     }
 }
 
 impl Platform for X11 {
     fn selection(&self) -> Result<String> {
-        bail!("not implemented")
+        let text = self
+            .read_text(AtomEnum::PRIMARY.into())
+            .context("couldn't read the selected text")?;
+        Ok(text.unwrap_or_default())
     }
+
     fn active_window(&self) -> Result<Option<Window>> {
-        bail!("not implemented")
+        let Some(id) = self.active_window_id()? else {
+            return Ok(None);
+        };
+        Ok(Some(Window {
+            id: id.to_string(),
+            // The window may just have closed
+            class: self.window_class(id).unwrap_or_default(),
+        }))
     }
-    fn activate(&self, _window: &Window) -> Result<()> {
-        bail!("not implemented")
+
+    fn activate(&self, window: &Window) -> Result<()> {
+        let id: xproto::Window = window.id.parse().context("not an X11 window id")?;
+        if self.conn.get_window_attributes(id)?.reply().is_err() {
+            bail!("the window was closed");
+        }
+        if let Some(active) = self.ewmh_active_window()? {
+            let helper = create_window(&self.conn, self.root)?;
+            let time = server_time(&self.conn, helper);
+            self.conn.destroy_window(helper)?;
+            // 2: from a pager, so the window manager doesn't treat it as stealing the focus
+            let message = ClientMessageEvent::new(
+                32,
+                id,
+                self.atoms._NET_ACTIVE_WINDOW,
+                [2, time?, active, 0, 0],
+            );
+            let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+            self.conn
+                .send_event(false, self.root, mask, message)?
+                .check()?;
+        } else {
+            let raise = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+            self.conn.configure_window(id, &raise)?.check()?;
+            self.conn
+                .set_input_focus(InputFocus::PARENT, id, CURRENT_TIME)?
+                .check()
+                .context("couldn't focus the window")?;
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.active_window_id()? != Some(id) {
+            if Instant::now() > deadline {
+                bail!("the window didn't become active");
+            }
+            sleep(Duration::from_millis(10));
+        }
+        Ok(())
     }
+
     fn clipboard(&self) -> Result<Clipboard> {
-        bail!("not implemented")
+        self.read_clipboard().context("couldn't save the clipboard")
     }
+
     fn clipboard_text(&self) -> Result<Option<String>> {
-        bail!("not implemented")
+        self.read_text(self.atoms.CLIPBOARD)
+            .context("couldn't read the clipboard")
     }
-    fn set_clipboard(&self, _content: &Clipboard) -> Result<()> {
-        bail!("not implemented")
+
+    fn set_clipboard(&self, content: &Clipboard) -> Result<()> {
+        if content.is_empty() {
+            self.conn
+                .set_selection_owner(NONE, self.atoms.CLIPBOARD, CURRENT_TIME)?
+                .check()?;
+            return Ok(());
+        }
+        serve::spawn(content, self.display.as_deref()).context("couldn't set the clipboard")
     }
-    fn set_clipboard_text(&self, _text: &str) -> Result<()> {
-        bail!("not implemented")
+
+    fn set_clipboard_text(&self, text: &str) -> Result<()> {
+        let latin1 = text
+            .chars()
+            .map(|c| u8::try_from(c).unwrap_or(b'?'))
+            .collect();
+        let mut content = vec![ClipboardItem {
+            format: "STRING".into(),
+            data: latin1,
+        }];
+        for format in [
+            "UTF8_STRING",
+            "TEXT",
+            "text/plain",
+            "text/plain;charset=utf-8",
+        ] {
+            content.push(ClipboardItem {
+                format: format.into(),
+                data: text.into(),
+            });
+        }
+        self.set_clipboard(&content)
     }
-    fn paste(&self, _keys: PasteKeys) -> Result<()> {
-        bail!("not implemented")
+
+    fn paste(&self, keys: PasteKeys) -> Result<()> {
+        keyboard::paste(&self.conn, self.root, keys)
     }
-    fn select_back(&self, _count: usize) -> Result<()> {
-        bail!("not implemented")
+
+    fn select_back(&self, count: usize) -> Result<()> {
+        keyboard::select_back(&self.conn, self.root, count)
     }
 }
 
 pub fn listen(
-    _hotkeys: Vec<super::Hotkey>,
-    _on_unavailable: &mut dyn FnMut(&super::Hotkey, &str),
-    _on_press: &mut dyn FnMut(&super::Hotkey),
+    hotkeys: Vec<Hotkey>,
+    on_unavailable: &mut dyn FnMut(&Hotkey, &str),
+    on_press: &mut dyn FnMut(&Hotkey),
 ) -> Result<()> {
-    bail!("not implemented")
+    hotkeys::listen(None, &hotkeys, on_unavailable, on_press)
 }
 
 /// Child process: reads a JSON `Clipboard` on stdin, owns the CLIPBOARD selection, prints
 /// `ready`, and serves it until another program copies something.
 pub fn serve_clipboard() -> Result<()> {
-    bail!("not implemented")
+    serve::serve()
+}
+
+fn connect(display: Option<&str>) -> Result<(RustConnection, xproto::Window)> {
+    let (conn, screen) = x11rb::connect(display).context("couldn't connect to the X server")?;
+    let root = conn.setup().roots[screen].root;
+    Ok((conn, root))
+}
+
+/// An invisible window that gets PropertyNotify events, for talking to other clients.
+fn create_window(conn: &RustConnection, root: xproto::Window) -> Result<xproto::Window> {
+    let window = conn.generate_id()?;
+    conn.create_window(
+        COPY_DEPTH_FROM_PARENT,
+        window,
+        root,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_OUTPUT,
+        COPY_FROM_PARENT,
+        &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+    )?
+    .check()?;
+    Ok(window)
+}
+
+/// The X server's current time. It only tells through events, so cause one on `window`.
+fn server_time(conn: &RustConnection, window: xproto::Window) -> Result<Timestamp> {
+    let property = AtomEnum::WM_NAME;
+    conn.change_property8(PropMode::APPEND, window, property, AtomEnum::STRING, &[])?
+        .check()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while let Some(event) = next_event(conn, deadline)? {
+        if let Event::PropertyNotify(event) = event
+            && event.window == window
+        {
+            return Ok(event.time);
+        }
+    }
+    bail!("the X server didn't tell the time")
+}
+
+/// The next event, or `None` once `deadline` has passed. x11rb can't wait with a timeout.
+fn next_event(conn: &RustConnection, deadline: Instant) -> Result<Option<Event>, ConnectionError> {
+    conn.flush()?;
+    loop {
+        if let Some(event) = conn.poll_for_event()? {
+            return Ok(Some(event));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        sleep(Duration::from_millis(2));
+    }
 }
