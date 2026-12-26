@@ -204,10 +204,14 @@ fn inside_sway() {
     wayland.paste(PasteKeys::Normal).unwrap();
     sleep(Duration::from_millis(300));
     wayland.select_back(4).unwrap();
-    sleep(Duration::from_millis(300));
-    assert_eq!(wayland.selection().unwrap(), "text");
+    // This also shows whether the right text was selected. The selection itself doesn't: GTK 4
+    // offers an empty one if text in a single-line field was selected with Shift and arrow keys.
     wayland.set_clipboard_text("word").unwrap();
     wayland.paste(PasteKeys::Normal).unwrap();
+    sleep(Duration::from_millis(300));
+    wayland.press(&["ctrl"], "a", 1).unwrap();
+    sleep(Duration::from_millis(300));
+    assert_eq!(wayland.selection().unwrap(), "new word");
     wayland.press(&[], "Return", 1).unwrap();
     let mut answer = String::new();
     let mut stdout = first.0.stdout.take().unwrap();

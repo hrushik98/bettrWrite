@@ -145,7 +145,7 @@ echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node
 
 Restart afterwards. With ydotool 1.0 or later, also run `systemctl --user enable --now ydotool`.
 
-**Tested on:** X11 with XFCE, Sway, and GNOME's compositor. KDE and Hyprland should work but haven't been tested. Wayland shows programs less than X11 does, so bettrWrite can't notice typing and clicks there, and on GNOME and KDE not even a switch to another window. Copied rich text comes back as plain text.
+**Tested on:** X11 with XFCE, Sway, and GNOME's compositor. KDE and Hyprland should work but haven't been tested. Wayland shows programs less than X11 does, so bettrWrite can't notice typing and clicks there, and on GNOME and KDE not even a switch to another window. Copied rich text comes back as plain text. In single-line fields of GTK 4 apps on Wayland, text selected with Shift and the arrow keys looks empty to other programs, so select it with Ctrl+A. For the same reason, undo puts the original on the clipboard there.
 
 ## Privacy
 

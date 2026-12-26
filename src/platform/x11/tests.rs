@@ -193,7 +193,13 @@ impl Desktop {
         self.start_client(command.args([title, text, stall]));
         let x11 = self.x11();
         let mut window = None;
+        let start = Instant::now();
         wait_for("the GTK app", || {
+            // If xfwm4 has only just started on a busy computer, it may keep the focus itself
+            if start.elapsed() > Duration::from_secs(5) {
+                let class = format!("^{title}$");
+                self.output("xdotool", &["search", "--class", &class, "windowactivate"]);
+            }
             window = x11.active_window().unwrap().filter(|w| w.class == title);
             window.is_some()
         });
@@ -1427,8 +1433,9 @@ fn tells_when_a_slow_app_has_fetched_the_text() {
     let mut desktop = gtk_desktop!();
     let app = desktop.open_app("app", "", "1.5");
     let x11 = desktop.x11();
-    // More than fits into one message
-    let text = "naïve text\n".repeat(60_000);
+    // More than fits into one message, but not many lines, which take GTK long to lay out
+    let line = "naïve text ".repeat(9) + "\n";
+    let text = line.repeat(4_000);
     let offer = x11.offer_text(&text, Some(&app)).unwrap();
     // As a clipboard manager would
     desktop.output("xclip", &["-o", "-selection", "clipboard"]);
@@ -1439,9 +1446,12 @@ fn tells_when_a_slow_app_has_fetched_the_text() {
     x11.set_clipboard_text("what was there before").unwrap();
     // Again, without waiting
     assert!(offer.was_fetched(Duration::ZERO).unwrap());
-    thread::sleep(Duration::from_millis(1000));
-    desktop.xdotool(&["key", "ctrl+a"]);
-    wait_for("the pasted text", || x11.selection().unwrap() == text);
+    // The app may still be busy inserting this much text, or too busy to answer
+    wait_for("the pasted text", || {
+        thread::sleep(Duration::from_millis(1000));
+        desktop.xdotool(&["key", "ctrl+a"]);
+        x11.selection().is_ok_and(|selected| selected == text)
+    });
 }
 
 #[test]
