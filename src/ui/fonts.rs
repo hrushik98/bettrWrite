@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use eframe::egui::{
     FallbackRequest, FontData, FontDefinitions, FontFamily, FontInsert, FontProvider,
+    has_emoji_presentation,
 };
 
 use super::theme;
@@ -61,9 +62,14 @@ impl FontProvider for Fallback {
         }
         let character = request.cluster.chars().next()? as u32;
         let is_bold = *request.family == theme::bold();
-        let style = if is_bold { "sans:bold" } else { "sans" };
-        // Colour glyphs, such as most emoji, would be invisible without epaint's `color_fonts`.
-        let child = fc_match(&format!("{style}:color=False:charset={character:x}"))?;
+        let style = if has_emoji_presentation(request.cluster) {
+            "emoji"
+        } else if is_bold {
+            "sans:bold"
+        } else {
+            "sans"
+        };
+        let child = fc_match(&format!("{style}:charset={character:x}"))?;
         let (name, data) = load(child, is_bold)?;
         Some(FontInsert::new(&name, data, Vec::new()))
     }
