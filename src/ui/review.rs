@@ -17,6 +17,7 @@ pub struct Preview {
     text: LayoutJob,
     removed_words: usize,
     added_words: usize,
+    enter_pressed: bool,
 }
 
 impl Preview {
@@ -25,6 +26,7 @@ impl Preview {
             text: LayoutJob::default(),
             removed_words: 0,
             added_words: 0,
+            enter_pressed: false,
         };
         for (change, text) in diff::words(before, after) {
             let text = window::displayable(&text);
@@ -47,9 +49,19 @@ impl Preview {
         preview
     }
 
-    pub fn handle(&self, event: &Event) -> Option<Response> {
+    pub fn handle(&mut self, event: &Event) -> Option<Response> {
+        // Accept once Enter is let go: Hyprland drops the keys we paste with while one is held.
+        // The press must be ours too, or an Enter meant for another app would accept.
+        if let Event::Key {
+            key: Key::Enter,
+            pressed,
+            ..
+        } = event
+        {
+            let was_pressed = std::mem::replace(&mut self.enter_pressed, *pressed);
+            return (was_pressed && !pressed).then_some(Response::Accept);
+        }
         match window::pressed(event)? {
-            (Key::Enter, _) => Some(Response::Accept),
             (Key::Escape, _) => Some(Response::Cancelled),
             _ => window::copy_shortcut(event),
         }
@@ -147,9 +159,22 @@ mod tests {
 
     #[test]
     fn keys() {
-        let preview = Preview::new("a", "b");
-        let press = |key, modifiers| preview.handle(&window::tests::key(key, modifiers));
-        assert_eq!(press(Key::Enter, Modifiers::NONE), Some(Response::Accept));
+        let mut preview = Preview::new("a", "b");
+        let release = Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // Pressed before the window had the keyboard
+        assert_eq!(preview.handle(&release), None);
+        let enter = window::tests::key(Key::Enter, Modifiers::NONE);
+        assert_eq!(preview.handle(&enter), None);
+        assert_eq!(preview.handle(&enter), None);
+        assert_eq!(preview.handle(&release), Some(Response::Accept));
+
+        let mut press = |key, modifiers| preview.handle(&window::tests::key(key, modifiers));
         assert_eq!(
             press(Key::Escape, Modifiers::NONE),
             Some(Response::Cancelled)
