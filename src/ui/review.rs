@@ -49,7 +49,8 @@ impl Preview {
         preview
     }
 
-    pub fn handle(&mut self, event: &Event) -> Option<Response> {
+    /// `focused` is whether the window has the keyboard after the batch `event` came in.
+    pub fn handle(&mut self, event: &Event, focused: bool) -> Option<Response> {
         // Accept once Enter is let go: Hyprland drops the keys we paste with while one is held.
         // The press must be ours too, or an Enter meant for another app would accept.
         if let Event::Key {
@@ -59,7 +60,12 @@ impl Preview {
         } = event
         {
             let was_pressed = std::mem::replace(&mut self.enter_pressed, *pressed);
-            return (was_pressed && !pressed).then_some(Response::Accept);
+            // On X11, winit also reports held keys as released just before the focus is lost
+            return (was_pressed && !pressed && focused).then_some(Response::Accept);
+        }
+        if let Event::WindowFocused(false) = event {
+            // On Wayland, the release then goes to another app
+            self.enter_pressed = false;
         }
         match window::pressed(event)? {
             (Key::Escape, _) => Some(Response::Cancelled),
@@ -168,13 +174,19 @@ mod tests {
             modifiers: Modifiers::NONE,
         };
         // Pressed before the window had the keyboard
-        assert_eq!(preview.handle(&release), None);
+        assert_eq!(preview.handle(&release, true), None);
         let enter = window::tests::key(Key::Enter, Modifiers::NONE);
-        assert_eq!(preview.handle(&enter), None);
-        assert_eq!(preview.handle(&enter), None);
-        assert_eq!(preview.handle(&release), Some(Response::Accept));
+        assert_eq!(preview.handle(&enter, true), None);
+        assert_eq!(preview.handle(&enter, true), None);
+        assert_eq!(preview.handle(&release, true), Some(Response::Accept));
+        // The focus was lost while Enter was held, with a synthetic release and without
+        assert_eq!(preview.handle(&enter, true), None);
+        assert_eq!(preview.handle(&release, false), None);
+        assert_eq!(preview.handle(&enter, true), None);
+        assert_eq!(preview.handle(&Event::WindowFocused(false), false), None);
+        assert_eq!(preview.handle(&release, true), None);
 
-        let mut press = |key, modifiers| preview.handle(&window::tests::key(key, modifiers));
+        let mut press = |key, modifiers| preview.handle(&window::tests::key(key, modifiers), true);
         assert_eq!(
             press(Key::Escape, Modifiers::NONE),
             Some(Response::Cancelled)
