@@ -109,7 +109,11 @@ impl App for Window {
         }
         let response = match &mut self.view {
             View::Menu(menu) => menu.handle(&mut input.events),
-            View::Preview(preview) => input.events.iter().find_map(|e| preview.handle(e)),
+            View::Preview(preview) => {
+                let focused = input.focused;
+                let mut events = input.events.iter();
+                events.find_map(|event| preview.handle(event, focused))
+            }
             View::Show(answer) => input.events.iter().find_map(|e| answer.handle(e)),
         };
         if let Some(response) = response {
